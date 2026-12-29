@@ -437,7 +437,7 @@ struct FCAgXParams {
     float contrast;
     float vibrance;
     float warmth;
-    float reserved0;
+    uint applyAgXCurve;
     float reserved1;
 };
 
@@ -505,7 +505,7 @@ kernel void fcAgXToneMap(
         c *= exp2(-p.highlightRecover * 1.05f * hiMask);
     }
 
-    float3 mapped = fcApplyAgX(c);
+    float3 mapped = (p.applyAgXCurve != 0u) ? fcApplyAgX(c) : clamp(c / (1.0f + max(c - float3(0.85f), float3(0.0f)) * 0.25f), 0.0f, 1.0f);
 
     // Midtone contrast & natural vibrance (protects saturated skin tones)
     if (abs(p.contrast) > 0.005f) {

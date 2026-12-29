@@ -1,6 +1,7 @@
 import Foundation
 import Photos
 import UIKit
+import ImageIO
 import UniformTypeIdentifiers
 
 /// Non-destructive local vault (`FreshCamVault`) + zero-reencode `PHAssetCreationRequest` Photos exporter.
@@ -13,6 +14,7 @@ public final class FCPhotoLibraryEngine: ObservableObject {
 
     public let vaultURL: URL
     private let indexURL: URL
+    private var thumbnailCache: [UUID: UIImage] = [:]
 
     public init(directory: URL? = nil) {
         let root = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -25,6 +27,22 @@ public final class FCPhotoLibraryEngine: ObservableObject {
 
     public func url(for fileName: String) -> URL {
         vaultURL.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public func thumbnail(for item: FCVaultItem) -> UIImage? {
+        if let cached = thumbnailCache[item.id] { return cached }
+        let fileURL = url(for: item.displayFileName)
+        guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 360
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let ui = UIImage(cgImage: cg)
+        thumbnailCache[item.id] = ui
+        return ui
     }
 
     public func saveNewCapture(
@@ -92,12 +110,13 @@ public final class FCPhotoLibraryEngine: ObservableObject {
 
         let photoID = await exportHEICToSystemPhotos(data: exported.data, pairedDNG: nil)
 
+        thumbnailCache.removeValue(forKey: item.id)
         if let idx = items.firstIndex(where: { $0.id == item.id }) {
             items[idx].displayFileName = newDispName
             items[idx].recipe = newRecipe
             if let photoID { items[idx].photoKitLocalIdentifier = photoID }
             persistIndex()
-            if idx == 0 { latestThumbnail = UIImage(data: exported.data) }
+            if idx == 0 { latestThumbnail = thumbnail(for: items[idx]) ?? UIImage(data: exported.data) }
         }
         try? FileManager.default.removeItem(at: url(for: oldDisp))
         return photoID != nil
@@ -124,8 +143,7 @@ public final class FCPhotoLibraryEngine: ObservableObject {
         }
 
         return await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
-            let idBox = FCLock()
-            var createdID: String? = nil
+            let idBox = FCValueBox<String?>(nil)
 
             PHPhotoLibrary.shared().performChanges({
                 let req = PHAssetCreationRequest.forAsset()
@@ -138,14 +156,12 @@ public final class FCPhotoLibraryEngine: ObservableObject {
                     dngOpts.uniformTypeIdentifier = "com.adobe.raw-image"
                     req.addResource(with: .alternatePhoto, data: pairedDNG, options: dngOpts)
                 }
-                let placeholderID = req.placeholderForCreatedAsset?.localIdentifier
-                idBox.withLock { createdID = placeholderID }
+                idBox.set(req.placeholderForCreatedAsset?.localIdentifier)
             }) { success, error in
                 if let error {
                     FCLogger.storage.error("Photos save failed: \(error.localizedDescription)")
                 }
-                let resultID = success ? idBox.withLock { createdID } : nil
-                cont.resume(returning: resultID)
+                cont.resume(returning: success ? idBox.get() : nil)
             }
         }
     }

@@ -29,7 +29,8 @@ public final class FCEditorEngine: @unchecked Sendable {
         hardwareSkinMatte: CIImage? = nil,
         hardwareHairMatte: CIImage? = nil,
         hardwarePortraitMatte: CIImage? = nil,
-        preferOpticalMetalBokeh: Bool = false
+        preferOpticalMetalBokeh: Bool = false,
+        isSceneReferredLinear: Bool = true
     ) -> FCRenderedPair {
         var hdr = linearInput
 
@@ -76,7 +77,8 @@ public final class FCEditorEngine: @unchecked Sendable {
             highlightRecover: Float(-recipe.highlights),
             contrast: Float(recipe.contrast),
             vibrance: Float(recipe.vibrance),
-            warmth: Float(recipe.warmth)
+            warmth: Float(recipe.warmth),
+            applyAgXCurve: isSceneReferredLinear
         )
 
         return FCRenderedPair(sdrBaseImage: sdr, linearHDRImage: hdr)

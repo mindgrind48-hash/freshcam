@@ -193,7 +193,8 @@ public final class FCMetalRenderer: @unchecked Sendable {
         highlightRecover: Float,
         contrast: Float,
         vibrance: Float,
-        warmth: Float
+        warmth: Float,
+        applyAgXCurve: Bool = true
     ) -> CIImage {
         guard let device, let queue = commandQueue, let pipe = agxPipeline,
               let inTex = makeRGBA16FloatTexture(from: image) else { return image }
@@ -210,7 +211,7 @@ public final class FCMetalRenderer: @unchecked Sendable {
             var contrast: Float
             var vibrance: Float
             var warmth: Float
-            var reserved0: Float
+            var applyAgXCurve: UInt32
             var reserved1: Float
         }
         var p = Params(
@@ -220,7 +221,7 @@ public final class FCMetalRenderer: @unchecked Sendable {
             contrast: contrast,
             vibrance: vibrance,
             warmth: warmth,
-            reserved0: 0,
+            applyAgXCurve: applyAgXCurve ? 1 : 0,
             reserved1: 0
         )
         enc.setComputePipelineState(pipe)

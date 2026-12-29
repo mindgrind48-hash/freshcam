@@ -64,18 +64,28 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
         }
 
         // 3. Processed HEIC / Front camera 16-bit half-float multi-frame merge
-        let processedCIs = frames.compactMap { frame -> CIImage? in
-            if let data = frame.processedData {
-                return CIImage(data: data, options: [.applyOrientationProperty: true])
+        let pairedProcessed: [(frame: FCCapturedFrame, image: CIImage)] = frames.compactMap { frame in
+            if let data = frame.processedData,
+               let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) {
+                return (frame, ci)
             }
-            if let dng = frame.rawDNGData {
-                return rawEngine.developZeroProcess(data: dng)
+            if let dng = frame.rawDNGData,
+               let dev = rawEngine.developZeroProcess(data: dng) {
+                return (frame, dev)
             }
             return nil
         }
-        if processedCIs.count >= 2 {
-            let refIdx = min(pickShortReferenceIndex(frames), processedCIs.count - 1)
-            if let merged = mergeRGBFrames(processedCIs, referenceIndex: refIdx) {
+        let processedCIs = pairedProcessed.map(\.image)
+        if pairedProcessed.count >= 2 {
+            let refIdx = min(pickShortReferenceIndex(pairedProcessed.map(\.frame)), pairedProcessed.count - 1)
+            let refFrame = pairedProcessed[refIdx].frame
+            let refProd = FCRawEngine.exposureProduct(from: refFrame.metadata)
+            let normalizedCIs: [CIImage] = pairedProcessed.enumerated().map { idx, pair in
+                guard idx != refIdx else { return pair.image }
+                let compEV = computeCompensationEV(frame: pair.frame, reference: refFrame, refProd: refProd)
+                return applyEV(pair.image, ev: compEV)
+            }
+            if let merged = mergeRGBFrames(normalizedCIs, referenceIndex: refIdx) {
                 return FCHDRFusionOutput(
                     linearHDRImage: merged,
                     usedBayerMosaic: false,
@@ -313,7 +323,8 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
             return nil
         }
 
-        let oriented = applyExifOrientation(sensorCI, metadata: refFrame.metadata)
+        let uprightSensorCI = sensorCI.oriented(.downMirrored)
+        let oriented = applyExifOrientation(uprightSensorCI, metadata: refFrame.metadata)
         return FCHDRFusionOutput(
             linearHDRImage: oriented,
             usedBayerMosaic: true,
@@ -412,9 +423,13 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
     // MARK: - Helpers
 
     private func pickShortReferenceIndex(_ frames: [FCCapturedFrame]) -> Int {
-        // Choose the most underexposed (or earliest zero/negative EV) frame so highlights stay unclipped
         frames.indices.min { a, b in
-            frames[a].exposureBiasUsed < frames[b].exposureBiasUsed
+            if abs(frames[a].exposureBiasUsed - frames[b].exposureBiasUsed) > 0.05 {
+                return frames[a].exposureBiasUsed < frames[b].exposureBiasUsed
+            }
+            let pa = FCRawEngine.exposureProduct(from: frames[a].metadata) ?? Double.greatestFiniteMagnitude
+            let pb = FCRawEngine.exposureProduct(from: frames[b].metadata) ?? Double.greatestFiniteMagnitude
+            return pa < pb
         } ?? 0
     }
 

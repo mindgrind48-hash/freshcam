@@ -22,6 +22,44 @@ public final class FCSendableBox<Value>: @unchecked Sendable {
     public init(_ value: Value) { self.value = value }
 }
 
+/// Thread-safe mutable value box for crossing Swift 6 `@Sendable` callback boundaries without captured `var` errors.
+public final class FCValueBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = FCLock()
+    private var storage: Value
+    public init(_ initial: Value) { self.storage = initial }
+    public func set(_ newValue: Value) { lock.withLock { storage = newValue } }
+    public func get() -> Value { lock.withLock { storage } }
+}
+
+/// Thread-safe one-shot throwing continuation guard (prevents double-resume on watchdog timeout).
+public final class FCThrowingContinuationGate<T: Sendable>: @unchecked Sendable {
+    private let lock = FCLock()
+    private var resumed = false
+    private let continuation: CheckedContinuation<T, Error>
+    public init(_ continuation: CheckedContinuation<T, Error>) { self.continuation = continuation }
+    public func resume(with result: Result<T, Error>) {
+        let shouldFire = lock.withLock { () -> Bool in
+            guard !resumed else { return false }
+            resumed = true
+            return true
+        }
+        if shouldFire { continuation.resume(with: result) }
+    }
+}
+
+/// Swift 6 Sendable wrapper around `DispatchWorkItem` for capture timeout watchdogs.
+public final class FCWatchdog: @unchecked Sendable {
+    private let workItem: DispatchWorkItem
+    public init(after seconds: TimeInterval, onTimeout: @escaping @Sendable () -> Void) {
+        let item = DispatchWorkItem(block: onTimeout)
+        self.workItem = item
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+    public func cancel() {
+        workItem.cancel()
+    }
+}
+
 public enum FCLogger {
     public static let camera = Logger(subsystem: "com.mindgrind.freshcam", category: "camera")
     public static let raw = Logger(subsystem: "com.mindgrind.freshcam", category: "raw")

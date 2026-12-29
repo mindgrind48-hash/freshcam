@@ -153,10 +153,13 @@ public final class FCAppState: ObservableObject {
     }
 
     private func executeCapture(_ req: FCCaptureRequest) async {
+        var modifiedExposure = false
         defer {
             isCapturing = false
             captureProgress = nil
-            camera.restoreContinuousAutoExposure()
+            if modifiedExposure {
+                camera.restoreContinuousAutoExposure()
+            }
         }
 
         do {
@@ -188,14 +191,21 @@ public final class FCAppState: ObservableObject {
 
                 var zeroRecipe = req.recipe
                 zeroRecipe.captureSharpening = 0.0
-                let pair = editorEngine.renderPair(linearInput: baseLinear, recipe: zeroRecipe)
-                guard let exported = editorEngine.stylesBridge.encodeHybridHEIC(
-                    sdrBaseImage: pair.sdrBaseImage,
-                    linearHDRImage: pair.linearHDRImage,
-                    metadata: frame.metadata,
-                    embedAdaptiveHDRGainMap: req.recipe.embedAdaptiveHDRGainMap,
-                    unlockStyles3: req.recipe.unlockStyles3OnExport
-                ) else {
+                let isRAW = (frame.rawDNGData != nil)
+                let engine = editorEngine
+                let baseBox = FCSendableBox(baseLinear)
+                let frameBox = FCSendableBox(frame)
+                let rec = zeroRecipe
+                guard let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+                    let pair = engine.renderPair(linearInput: baseBox.value, recipe: rec, isSceneReferredLinear: isRAW)
+                    return engine.stylesBridge.encodeHybridHEIC(
+                        sdrBaseImage: pair.sdrBaseImage,
+                        linearHDRImage: isRAW ? pair.linearHDRImage : nil,
+                        metadata: frameBox.value.metadata,
+                        embedAdaptiveHDRGainMap: rec.embedAdaptiveHDRGainMap && isRAW,
+                        unlockStyles3: rec.unlockStyles3OnExport
+                    )
+                }.value else {
                     throw FCCaptureError.encodingFailed
                 }
 
@@ -237,27 +247,33 @@ public final class FCAppState: ObservableObject {
                 }
 
                 captureProgress = FCCaptureProgress(stage: "Rendering \(req.recipe.bokehStyle.rawValue) Bokeh & Skin…", fraction: 0.70)
-                let pair = editorEngine.renderPair(
-                    linearInput: baseCI,
-                    recipe: req.recipe,
-                    depthData: depthFrame.depthData,
-                    hardwareSkinMatte: depthFrame.skinMatteCI,
-                    hardwareHairMatte: depthFrame.hairMatteCI,
-                    hardwarePortraitMatte: depthFrame.portraitMatteCI,
-                    preferOpticalMetalBokeh: (req.recipe.bokehStyle != .circular)
-                )
-
-                captureProgress = FCCaptureProgress(stage: "Embedding Depth, Gain Map & Styles 3…", fraction: 0.90)
-                guard let exported = editorEngine.stylesBridge.encodeHybridHEIC(
-                    sdrBaseImage: pair.sdrBaseImage,
-                    linearHDRImage: pair.linearHDRImage,
-                    metadata: depthFrame.metadata,
-                    depthData: depthFrame.depthData,
-                    portraitEffectsMatte: depthFrame.portraitEffectsMatte,
-                    semanticMattes: depthFrame.semanticMattes,
-                    embedAdaptiveHDRGainMap: req.recipe.embedAdaptiveHDRGainMap,
-                    unlockStyles3: req.recipe.unlockStyles3OnExport
-                ) else {
+                let engine = editorEngine
+                let baseBox = FCSendableBox(baseCI)
+                let dfBox = FCSendableBox(depthFrame)
+                let rec = req.recipe
+                guard let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+                    let df = dfBox.value
+                    let pair = engine.renderPair(
+                        linearInput: baseBox.value,
+                        recipe: rec,
+                        depthData: df.depthData,
+                        hardwareSkinMatte: df.skinMatteCI,
+                        hardwareHairMatte: df.hairMatteCI,
+                        hardwarePortraitMatte: df.portraitMatteCI,
+                        preferOpticalMetalBokeh: (rec.bokehStyle != .circular),
+                        isSceneReferredLinear: false
+                    )
+                    return engine.stylesBridge.encodeHybridHEIC(
+                        sdrBaseImage: pair.sdrBaseImage,
+                        linearHDRImage: nil,
+                        metadata: df.metadata,
+                        depthData: df.depthData,
+                        portraitEffectsMatte: df.portraitEffectsMatte,
+                        semanticMattes: df.semanticMattes,
+                        embedAdaptiveHDRGainMap: false,
+                        unlockStyles3: rec.unlockStyles3OnExport
+                    )
+                }.value else {
                     throw FCCaptureError.encodingFailed
                 }
 
@@ -286,20 +302,20 @@ public final class FCAppState: ObservableObject {
                 let targetCount = req.frameCount.rawValue
                 var appliedFrontBias = false
 
+                var manualBracketExp: (duration: CMTime, iso: Float)? = nil
                 if req.isFrontCamera {
-                    // Confirmed iOS 27 TrueDepth workaround: setExposureTargetBias works while setExposureModeCustom is ignored!
                     captureProgress = FCCaptureProgress(stage: "Boosting Front Exposure (+3.0 EV)…", fraction: 0.12)
                     _ = await camera.setExposureBiasAndWait(3.0)
                     appliedFrontBias = true
-                } else {
-                    let chosenShutter = req.nightShutter.seconds ?? motion.recommendedNightShutterSeconds(isTelephoto: req.lens == .tele4x)
-                    if req.nightShutter != .auto {
-                        captureProgress = FCCaptureProgress(stage: "Locking \(req.nightShutter.rawValue) Shutter…", fraction: 0.12)
-                        _ = await camera.setManualExposureAndWait(durationSeconds: chosenShutter)
-                    }
+                    modifiedExposure = true
+                } else if let fixedShutter = req.nightShutter.seconds {
+                    captureProgress = FCCaptureProgress(stage: "Locking \(req.nightShutter.rawValue) Shutter…", fraction: 0.12)
+                    _ = await camera.setManualExposureAndWait(durationSeconds: fixedShutter)
+                    manualBracketExp = camera.clampedManualBracketExposure(durationSeconds: fixedShutter)
+                    modifiedExposure = true
                 }
 
-                let schedule = req.isFrontCamera
+                let schedule = (req.isFrontCamera || manualBracketExp != nil)
                     ? Array(repeating: Float(0.0), count: targetCount)
                     : FCMath.exposureSchedule(mode: .hdrEnhanced, count: targetCount)
 
@@ -307,7 +323,8 @@ public final class FCAppState: ObservableObject {
                 let frames = try await captureEngine.captureMultiFrameBurst(
                     evSchedule: schedule,
                     preferBayerRAW: !req.isFrontCamera,
-                    supportedDimensions: dims
+                    supportedDimensions: dims,
+                    manualExposure: manualBracketExp
                 ) { [weak self] done, total in
                     Task { @MainActor [weak self] in
                         let frac = 0.20 + 0.45 * (Double(done) / Double(max(total, 1)))
@@ -317,38 +334,47 @@ public final class FCAppState: ObservableObject {
 
                 if appliedFrontBias {
                     camera.restoreContinuousAutoExposure()
+                    modifiedExposure = false
                 }
 
                 captureProgress = FCCaptureProgress(stage: "Merging & Brightening Night Sight…", fraction: 0.72)
-                guard let nightOut = nightEngine.processNightBurst(frames: frames, isFrontCamera: req.isFrontCamera) else {
-                    throw FCCaptureError.encodingFailed
-                }
-
-                // If Portrait + Night Sight is enabled, run Vision segmentation DIRECTLY on the merged,
-                // brightened frame + premultiplied Metal optical bokeh -> ZERO edge artifacts!
-                let stageLabel = req.combinePortraitWithNightSight
-                    ? "Applying Halo-Free Night Portrait Bokeh…"
-                    : "AgX DSLR Tone Map & Adaptive HDR…"
-                captureProgress = FCCaptureProgress(stage: stageLabel, fraction: 0.86)
-
+                let nEngine = nightEngine
+                let eEngine = editorEngine
                 var nightRecipe = req.recipe
                 nightRecipe.portraitEnabled = req.combinePortraitWithNightSight
-                let pair = editorEngine.renderPair(
-                    linearInput: nightOut.linearHDRImage,
-                    recipe: nightRecipe,
-                    preferOpticalMetalBokeh: true
-                )
+                let finalNightRecipe = nightRecipe
+                let isFront = req.isFrontCamera
+                let refFrame = frames.first(where: { $0.rawDNGData != nil }) ?? frames.first
+                let refFrameBox = FCSendableBox(refFrame)
 
-                let refFrame = frames.first
-                guard let exported = editorEngine.stylesBridge.encodeHybridHEIC(
-                    sdrBaseImage: pair.sdrBaseImage,
-                    linearHDRImage: pair.linearHDRImage,
-                    metadata: refFrame?.metadata ?? [:],
-                    embedAdaptiveHDRGainMap: req.recipe.embedAdaptiveHDRGainMap,
-                    unlockStyles3: req.recipe.unlockStyles3OnExport
-                ) else {
+                let processedNight = await Task.detached(priority: .userInitiated) { () -> (out: FCNightSightOutput, exported: FCExportedHEIC)? in
+                    guard let nightOut = nEngine.processNightBurst(frames: frames, isFrontCamera: isFront) else {
+                        return nil
+                    }
+                    let isSceneLinear = nightOut.usedBayerMosaic || (refFrameBox.value?.rawDNGData != nil)
+                    let pair = eEngine.renderPair(
+                        linearInput: nightOut.linearHDRImage,
+                        recipe: finalNightRecipe,
+                        preferOpticalMetalBokeh: true,
+                        isSceneReferredLinear: isSceneLinear
+                    )
+                    guard let exported = eEngine.stylesBridge.encodeHybridHEIC(
+                        sdrBaseImage: pair.sdrBaseImage,
+                        linearHDRImage: isSceneLinear ? pair.linearHDRImage : nil,
+                        metadata: refFrameBox.value?.metadata ?? [:],
+                        embedAdaptiveHDRGainMap: finalNightRecipe.embedAdaptiveHDRGainMap && isSceneLinear,
+                        unlockStyles3: finalNightRecipe.unlockStyles3OnExport
+                    ) else {
+                        return nil
+                    }
+                    return (nightOut, exported)
+                }.value
+
+                guard let processedNight else {
                     throw FCCaptureError.encodingFailed
                 }
+                let nightOut = processedNight.out
+                let exported = processedNight.exported
 
                 let origData = refFrame?.rawDNGData ?? exported.data
                 let origExt = (refFrame?.rawDNGData != nil) ? "dng" : "heic"
@@ -415,24 +441,40 @@ public final class FCAppState: ObservableObject {
                 }
 
                 captureProgress = FCCaptureProgress(stage: "Bayer RCD Merge & Highlight Recovery…", fraction: 0.70)
-                guard let merged = hdrEngine.mergeBurst(frames: frames, hdrMode: req.hdrMode) else {
+                let hEngine = hdrEngine
+                let modeForMerge = req.hdrMode
+                guard let merged = await Task.detached(priority: .userInitiated) {
+                    hEngine.mergeBurst(frames: frames, hdrMode: modeForMerge)
+                }.value else {
                     throw FCCaptureError.encodingFailed
                 }
                 linearHDR = merged.linearHDRImage
-                refMeta = frames.first?.metadata ?? [:]
-                savedDNG = frames.first?.rawDNGData
+                let bestRef = frames.first(where: { $0.rawDNGData != nil }) ?? frames.first
+                refMeta = bestRef?.metadata ?? [:]
+                savedDNG = bestRef?.rawDNGData
                 badge = merged.pipelineSummary
             }
 
             captureProgress = FCCaptureProgress(stage: "AgX DSLR Tone Map & Adaptive HDR Export…", fraction: 0.88)
-            let pair = editorEngine.renderPair(linearInput: linearHDR, recipe: req.recipe)
-            guard let exported = editorEngine.stylesBridge.encodeHybridHEIC(
-                sdrBaseImage: pair.sdrBaseImage,
-                linearHDRImage: pair.linearHDRImage,
-                metadata: refMeta,
-                embedAdaptiveHDRGainMap: req.recipe.embedAdaptiveHDRGainMap,
-                unlockStyles3: req.recipe.unlockStyles3OnExport
-            ) else {
+            let isSceneLinear = (savedDNG != nil) || badge.contains("Bayer") || badge.contains("RAW")
+            let eEngine = editorEngine
+            let hdrBox = FCSendableBox(linearHDR)
+            let metaBox = FCSendableBox(refMeta)
+            let rec = req.recipe
+            guard let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+                let pair = eEngine.renderPair(
+                    linearInput: hdrBox.value,
+                    recipe: rec,
+                    isSceneReferredLinear: isSceneLinear
+                )
+                return eEngine.stylesBridge.encodeHybridHEIC(
+                    sdrBaseImage: pair.sdrBaseImage,
+                    linearHDRImage: isSceneLinear ? pair.linearHDRImage : nil,
+                    metadata: metaBox.value,
+                    embedAdaptiveHDRGainMap: rec.embedAdaptiveHDRGainMap && isSceneLinear,
+                    unlockStyles3: rec.unlockStyles3OnExport
+                )
+            }.value else {
                 throw FCCaptureError.encodingFailed
             }
 

@@ -48,17 +48,24 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -d "Vendor/StylePortCore" ]; then
-            echo "Fetching verified StylePortCore sources & profiles..."
-            if git clone --depth 1 https://github.com/mindgrind48-hash/opcamera.git /tmp/styleport_src; then
-              if [ -d "/tmp/styleport_src/Vendor/StylePortCore" ]; then
-                mkdir -p Vendor
-                cp -R /tmp/styleport_src/Vendor/StylePortCore Vendor/StylePortCore
-                [ -f /tmp/styleport_src/NOTICE.md ] && cp /tmp/styleport_src/NOTICE.md NOTICE.md
-              fi
+            echo "Fetching verified StylePortCore sources & profiles from opcamera branches..."
+            for BR in feature/photon-raw-hdr-engine feature/portrait-skin-gcam-core main; do
               rm -rf /tmp/styleport_src
-            else
-              echo "WARNING: Could not fetch StylePortCore; building without HAS_STYLE_PORT_CORE."
-            fi
+              if git clone --depth 1 --branch "$BR" https://github.com/mindgrind48-hash/opcamera.git /tmp/styleport_src 2>/dev/null; then
+                if [ -d "/tmp/styleport_src/Vendor/StylePortCore" ]; then
+                  echo "Found Vendor/StylePortCore on opcamera branch: $BR"
+                  mkdir -p Vendor
+                  cp -R /tmp/styleport_src/Vendor/StylePortCore Vendor/StylePortCore
+                  [ -f /tmp/styleport_src/NOTICE.md ] && cp /tmp/styleport_src/NOTICE.md NOTICE.md
+                  rm -rf /tmp/styleport_src
+                  break
+                fi
+              fi
+            done
+            rm -rf /tmp/styleport_src
+          fi
+          if [ ! -d "Vendor/StylePortCore" ]; then
+            echo "WARNING: Vendor/StylePortCore not found; building without HAS_STYLE_PORT_CORE."
           fi
           if [ -d "Vendor/StylePortCore" ] && find Vendor/StylePortCore -name "*.swift" | grep -q .; then
             python3 scripts/enable_styleport.py

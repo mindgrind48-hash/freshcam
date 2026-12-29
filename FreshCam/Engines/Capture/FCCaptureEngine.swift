@@ -21,6 +21,7 @@ public enum FCCaptureError: LocalizedError, Sendable {
     case busy
     case bayerRAWUnavailable
     case bracketFailed(String)
+    case timedOut
     case encodingFailed
 
     public var errorDescription: String? {
@@ -28,6 +29,7 @@ public enum FCCaptureError: LocalizedError, Sendable {
         case .busy: return "Capture already in progress."
         case .bayerRAWUnavailable: return "12MP Bayer RAW unavailable on this camera."
         case .bracketFailed(let msg): return "Burst capture failed: \(msg)"
+        case .timedOut: return "Camera capture timed out and released the shutter."
         case .encodingFailed: return "Failed to encode output HEIC image."
         }
     }
@@ -101,10 +103,16 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         return try await withCheckedThrowingContinuation { cont in
+            let gate = FCThrowingContinuationGate<FCCapturedFrame>(cont)
             let id = settings.uniqueID
-            let proxy = FCSingleCaptureProxy(exposureBias: 0) { [weak self] result in
+            let watchdog = FCWatchdog(after: 35.0) { [weak self] in
                 self?.removeDelegate(id)
-                cont.resume(with: result)
+                gate.resume(with: .failure(FCCaptureError.timedOut))
+            }
+            let proxy = FCSingleCaptureProxy(exposureBias: 0) { [weak self] result in
+                watchdog.cancel()
+                self?.removeDelegate(id)
+                gate.resume(with: result)
             }
             self.storeDelegate(proxy, id: id)
             self.photoOutput.capturePhoto(with: settings, delegate: proxy)
@@ -117,6 +125,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         evSchedule: [Float],
         preferBayerRAW: Bool,
         supportedDimensions: [CMVideoDimensions],
+        manualExposure: (duration: CMTime, iso: Float)? = nil,
         onBatchProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> [FCCapturedFrame] {
         let maxHardwareBatch = max(1, min(photoOutput.maxBracketedCapturePhotoCount, 4))
@@ -137,6 +146,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
                         offsets: batchOffsets,
                         bayerType: bayerType,
                         supportedDimensions: supportedDimensions,
+                        manualExposure: manualExposure,
                         keepFullDNGOnFirstFrame: allFrames.isEmpty
                     )
                 } catch {
@@ -175,10 +185,21 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         offsets: [Float],
         bayerType: OSType?,
         supportedDimensions: [CMVideoDimensions],
+        manualExposure: (duration: CMTime, iso: Float)? = nil,
         keepFullDNGOnFirstFrame: Bool
     ) async throws -> [FCCapturedFrame] {
-        let bracketSettings = offsets.map {
-            AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0)
+        let bracketSettings: [AVCaptureBracketedStillImageSettings]
+        if let manualExposure {
+            bracketSettings = offsets.map { _ in
+                AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                    exposureDuration: manualExposure.duration,
+                    iso: manualExposure.iso
+                )
+            }
+        } else {
+            bracketSettings = offsets.map {
+                AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0)
+            }
         }
         let processedFmt: [String: Any]? = (bayerType == nil)
             ? [AVVideoCodecKey: photoOutput.availablePhotoCodecTypes.contains(.hevc) ? AVVideoCodecType.hevc : AVVideoCodecType.jpeg]
@@ -197,13 +218,19 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         return try await withCheckedThrowingContinuation { cont in
+            let gate = FCThrowingContinuationGate<[FCCapturedFrame]>(cont)
             let id = settings.uniqueID
+            let watchdog = FCWatchdog(after: 35.0) { [weak self] in
+                self?.removeDelegate(id)
+                gate.resume(with: .failure(FCCaptureError.timedOut))
+            }
             let proxy = FCBracketCaptureProxy(
                 offsets: offsets,
                 keepDNGOnFirstOnly: keepFullDNGOnFirstFrame
             ) { [weak self] result in
+                watchdog.cancel()
                 self?.removeDelegate(id)
-                cont.resume(with: result)
+                gate.resume(with: result)
             }
             self.storeDelegate(proxy, id: id)
             self.photoOutput.capturePhoto(with: settings, delegate: proxy)
@@ -243,7 +270,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
 
 private final class FCSingleCaptureProxy: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     private let exposureBias: Float
-    private let completion: (Result<FCCapturedFrame, Error>) -> Void
+    private let completion: @Sendable (Result<FCCapturedFrame, Error>) -> Void
     private let lock = FCLock()
     private var finished = false
     private var processedData: Data?
@@ -257,7 +284,7 @@ private final class FCSingleCaptureProxy: NSObject, AVCapturePhotoCaptureDelegat
     private var portraitCI: CIImage?
     private var metadata: [String: Any] = [:]
 
-    init(exposureBias: Float, completion: @escaping (Result<FCCapturedFrame, Error>) -> Void) {
+    init(exposureBias: Float, completion: @escaping @Sendable (Result<FCCapturedFrame, Error>) -> Void) {
         self.exposureBias = exposureBias
         self.completion = completion
     }
@@ -338,12 +365,12 @@ private final class FCSingleCaptureProxy: NSObject, AVCapturePhotoCaptureDelegat
 private final class FCBracketCaptureProxy: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     private let offsets: [Float]
     private let keepDNGOnFirstOnly: Bool
-    private let completion: (Result<[FCCapturedFrame], Error>) -> Void
+    private let completion: @Sendable (Result<[FCCapturedFrame], Error>) -> Void
     private let lock = FCLock()
     private var finished = false
     private var framesByIndex: [Int: FCCapturedFrame] = [:]
 
-    init(offsets: [Float], keepDNGOnFirstOnly: Bool, completion: @escaping (Result<[FCCapturedFrame], Error>) -> Void) {
+    init(offsets: [Float], keepDNGOnFirstOnly: Bool, completion: @escaping @Sendable (Result<[FCCapturedFrame], Error>) -> Void) {
         self.offsets = offsets
         self.keepDNGOnFirstOnly = keepDNGOnFirstOnly
         self.completion = completion

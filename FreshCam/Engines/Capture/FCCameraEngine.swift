@@ -118,6 +118,18 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         stateLock.withLock { currentDevice?.activeFormat.supportedMaxPhotoDimensions ?? [] }
     }
 
+    /// Returns clamped `(CMTime, iso)` for manual Night Sight brackets on the active rear device.
+    public func clampedManualBracketExposure(durationSeconds: Double) -> (duration: CMTime, iso: Float)? {
+        stateLock.withLock {
+            guard let dev = currentDevice, dev.position == .back else { return nil }
+            let minD = CMTimeGetSeconds(dev.activeFormat.minExposureDuration)
+            let maxD = min(1.0, CMTimeGetSeconds(dev.activeFormat.maxExposureDuration))
+            let dur = FCMath.clamp(durationSeconds, min: minD, max: maxD)
+            let iso = FCMath.clamp(max(dev.iso, 400), min: dev.activeFormat.minISO, max: min(dev.activeFormat.maxISO, 3200))
+            return (CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000), iso)
+        }
+    }
+
     public func focusAndExpose(at devicePoint: CGPoint) {
         sessionQueue.async { [weak self] in
             guard let self, let dev = self.currentDevice else { return }
@@ -260,6 +272,8 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         // - When `depthEnabled == true` (Portrait mode), pick a format with supported depth data formats.
         if depthEnabled {
             configureDepthFormatLocked(for: device)
+        } else if session.canSetSessionPreset(.photo) {
+            session.sessionPreset = .photo
         }
 
         if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
@@ -537,6 +551,19 @@ public final class FCCameraEngine: ObservableObject {
         controller.supportedMaxPhotoDimensions()
     }
 
+    public func clampedManualBracketExposure(durationSeconds: Double) -> (duration: CMTime, iso: Float)? {
+        controller.clampedManualBracketExposure(durationSeconds: durationSeconds)
+    }
+
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        guard let conn = attachedPreviewLayer?.connection else { return }
+        if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
+        if conn.isVideoMirroringSupported {
+            conn.automaticallyAdjustsVideoMirroring = false
+            conn.isVideoMirrored = state.isFrontCamera
+        }
+    }
+
     private func refreshRotationCoordinator() {
         captureRotObs?.invalidate()
         previewRotObs?.invalidate()
@@ -544,17 +571,8 @@ public final class FCCameraEngine: ObservableObject {
         let coord = AVCaptureDevice.RotationCoordinator(device: dev, previewLayer: attachedPreviewLayer)
         rotationCoordinator = coord
 
-        let applyPreview: (CGFloat) -> Void = { [weak self] angle in
-            guard let self, let conn = self.attachedPreviewLayer?.connection else { return }
-            if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
-            if conn.isVideoMirroringSupported {
-                conn.automaticallyAdjustsVideoMirroring = false
-                conn.isVideoMirrored = self.state.isFrontCamera
-            }
-        }
-
         controller.applyRotationAngle(coord.videoRotationAngleForHorizonLevelCapture)
-        applyPreview(coord.videoRotationAngleForHorizonLevelPreview)
+        applyPreviewRotation(coord.videoRotationAngleForHorizonLevelPreview)
 
         captureRotObs = coord.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] _, ch in
             guard let angle = ch.newValue else { return }
@@ -565,7 +583,7 @@ public final class FCCameraEngine: ObservableObject {
         previewRotObs = coord.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, ch in
             guard let angle = ch.newValue else { return }
             Task { @MainActor [weak self] in
-                applyPreview(angle)
+                self?.applyPreviewRotation(angle)
             }
         }
     }

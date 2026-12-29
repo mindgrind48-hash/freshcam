@@ -49,8 +49,7 @@ public struct GalleryView: View {
     private func galleryCard(_ item: FCVaultItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topLeading) {
-                if let data = try? Data(contentsOf: library.url(for: item.displayFileName)),
-                   let ui = UIImage(data: data) {
+                if let ui = library.thumbnail(for: item) {
                     Image(uiImage: ui)
                         .resizable()
                         .scaledToFill()

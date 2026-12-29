@@ -170,8 +170,15 @@ public struct PhotoEditorView: View {
 
         let currentRecipe = recipe
         let engine = app.editorEngine
+        let isLinearRAW = (item.rawDNGFileName != nil)
+        let scaledBox = FCSendableBox(scaled)
         let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-            let pair = engine.renderPair(linearInput: scaled, recipe: currentRecipe, preferOpticalMetalBokeh: true)
+            let pair = engine.renderPair(
+                linearInput: scaledBox.value,
+                recipe: currentRecipe,
+                preferOpticalMetalBokeh: true,
+                isSceneReferredLinear: isLinearRAW
+            )
             guard let cg = engine.renderer.renderToCGImage(pair.sdrBaseImage) else { return nil }
             return UIImage(cgImage: cg)
         }.value
@@ -187,13 +194,20 @@ public struct PhotoEditorView: View {
 
         let currentRecipe = recipe
         let engine = app.editorEngine
+        let isLinearRAW = (item.rawDNGFileName != nil)
+        let baseBox = FCSendableBox(base)
 
         let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
-            let pair = engine.renderPair(linearInput: base, recipe: currentRecipe, preferOpticalMetalBokeh: true)
+            let pair = engine.renderPair(
+                linearInput: baseBox.value,
+                recipe: currentRecipe,
+                preferOpticalMetalBokeh: true,
+                isSceneReferredLinear: isLinearRAW
+            )
             return engine.stylesBridge.encodeHybridHEIC(
                 sdrBaseImage: pair.sdrBaseImage,
-                linearHDRImage: pair.linearHDRImage,
-                embedAdaptiveHDRGainMap: currentRecipe.embedAdaptiveHDRGainMap,
+                linearHDRImage: isLinearRAW ? pair.linearHDRImage : nil,
+                embedAdaptiveHDRGainMap: currentRecipe.embedAdaptiveHDRGainMap && isLinearRAW,
                 unlockStyles3: currentRecipe.unlockStyles3OnExport
             )
         }.value

@@ -21,6 +21,8 @@ public final class FCRawEngine: @unchecked Sendable {
         filter.sharpnessAmount = 0.0
         filter.contrastAmount = 0.0
         filter.detailAmount = 0.0
+        filter.extendedDynamicRangeAmount = 1.0
+        filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = lensCorrection
         filter.isDraftModeEnabled = false
         return filter.outputImage

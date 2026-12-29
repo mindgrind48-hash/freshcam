@@ -50,7 +50,7 @@ public final class FCStyles3Bridge: @unchecked Sendable {
 
         var embeddedHDR = false
         if embedAdaptiveHDRGainMap, let hdr = linearHDRImage {
-            options[.hdrImage] = hdr
+            options[.hdrImage] = hdr.cropped(to: taggedSDR.extent)
             embeddedHDR = true
         }
         var embeddedDepth = false
