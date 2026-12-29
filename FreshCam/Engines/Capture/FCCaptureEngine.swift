@@ -35,9 +35,6 @@ public enum FCCaptureError: LocalizedError, Sendable {
     }
 }
 
-/// Clean AVFoundation still & multi-frame burst capture engine (Swift 6 async-lock safe!).
-/// - Clamps Bayer RAW strictly to 12MP so 48MP Quad-Bayer sensors never reject Bayer RAW.
-/// - Chains 3..4-frame hardware brackets cleanly to deliver 3, 6, 9, or 12-frame HDR+ / HDR+ Enhanced / Night Sight bursts.
 public final class FCCaptureEngine: NSObject, @unchecked Sendable {
     private let photoOutput: AVCapturePhotoOutput
     private let delegateLock = FCLock()
@@ -48,10 +45,22 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         super.init()
     }
 
-    public func hasGenuineBayerRAW() -> Bool {
-        photoOutput.availableRawPhotoPixelFormatTypes.contains {
-            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+    public func preferredBayerRAWFormat() -> OSType? {
+        let available = photoOutput.availableRawPhotoPixelFormatTypes
+        let preferred14Bit: [OSType] = [
+            kCVPixelFormatType_14Bayer_RGGB,
+            kCVPixelFormatType_14Bayer_BGGR,
+            kCVPixelFormatType_14Bayer_GRBG,
+            kCVPixelFormatType_14Bayer_GBRG
+        ]
+        if let unpacked = preferred14Bit.first(where: { available.contains($0) }) {
+            return unpacked
         }
+        return available.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+    }
+
+    public func hasGenuineBayerRAW() -> Bool {
+        preferredBayerRAWFormat() != nil
     }
 
     public func captureSinglePhoto(
@@ -60,9 +69,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         enableDepthAndMattes: Bool,
         supportedDimensions: [CMVideoDimensions]
     ) async throws -> FCCapturedFrame {
-        let bayerType = preferBayerRAW
-            ? photoOutput.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
-            : nil
+        let bayerType = preferBayerRAW ? preferredBayerRAWFormat() : nil
 
         let settings: AVCapturePhotoSettings
         if let bayerType {
@@ -74,19 +81,16 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
             settings.photoQualityPrioritization = photoOutput.maxPhotoQualityPrioritization
         }
 
-        // Flash
         switch flashMode {
         case .off: settings.flashMode = .off
         case .auto: settings.flashMode = photoOutput.supportedFlashModes.contains(.auto) ? .auto : .off
         case .on: settings.flashMode = photoOutput.supportedFlashModes.contains(.on) ? .on : .off
         }
 
-        // Dimensions: Clamp genuine Bayer RAW strictly to 12MP!
         if let dims = pickDimensions(from: supportedDimensions, clampTo12MP: (bayerType != nil)) {
             settings.maxPhotoDimensions = dims
         }
 
-        // Depth & Semantic Mattes (skin/hair/teeth/portrait matte) on processed HEIC captures
         if enableDepthAndMattes && bayerType == nil &&
            photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled {
             settings.isDepthDataDeliveryEnabled = true
@@ -119,8 +123,6 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Captures a multi-frame exposure burst (3, 6, 9, or 12 frames) by chaining legal hardware
-    /// `AVCapturePhotoBracketSettings` batches (respecting Apple's `maxBracketedCapturePhotoCount` cap of 4).
     public func captureMultiFrameBurst(
         evSchedule: [Float],
         preferBayerRAW: Bool,
@@ -129,9 +131,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         onBatchProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> [FCCapturedFrame] {
         let maxHardwareBatch = max(1, min(photoOutput.maxBracketedCapturePhotoCount, 4))
-        let bayerType = preferBayerRAW
-            ? photoOutput.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
-            : nil
+        let bayerType = preferBayerRAW ? preferredBayerRAWFormat() : nil
 
         let batches = FCMath.chunkSchedule(evSchedule, maxBatchSize: maxHardwareBatch)
         var allFrames: [FCCapturedFrame] = []
@@ -247,7 +247,6 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         }
         guard !valid.isEmpty else { return ceilPixels > 0 ? ceil : nil }
         if clampTo12MP {
-            // Pick closest dimension to 12MP (4032x3024) — guaranteed Bayer RAW legal on 48MP Quad-Bayer iPhones
             let target = 12_200_000.0
             return valid.min { a, b in
                 abs(Double(Int64(a.width) * Int64(a.height)) - target) <
@@ -257,16 +256,9 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         return valid.max { Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height) }
     }
 
-    private func storeDelegate(_ obj: NSObject, id: Int64) {
-        delegateLock.withLock { delegates[id] = obj }
-    }
-
-    private func removeDelegate(_ id: Int64) {
-        delegateLock.withLock { _ = delegates.removeValue(forKey: id) }
-    }
+    private func storeDelegate(_ obj: NSObject, id: Int64) { delegateLock.withLock { delegates[id] = obj } }
+    private func removeDelegate(_ id: Int64) { delegateLock.withLock { _ = delegates.removeValue(forKey: id) } }
 }
-
-// MARK: - Delegate Proxies
 
 private final class FCSingleCaptureProxy: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     private let exposureBias: Float
@@ -296,10 +288,7 @@ private final class FCSingleCaptureProxy: NSObject, AVCapturePhotoCaptureDelegat
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        if let error {
-            finish(.failure(error))
-            return
-        }
+        if let error { finish(.failure(error)); return }
         let rawOrient = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
         let exifOrient = CGImagePropertyOrientation(rawValue: rawOrient) ?? .up
 
@@ -330,23 +319,13 @@ private final class FCSingleCaptureProxy: NSObject, AVCapturePhotoCaptureDelegat
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        if let error {
-            finish(.failure(error))
-            return
-        }
+        if let error { finish(.failure(error)); return }
         let frame = lock.withLock {
             FCCapturedFrame(
-                processedData: processedData,
-                rawDNGData: rawData,
-                bayerBuffer: bayerBuf,
-                depthData: depthData,
-                portraitEffectsMatte: portraitMatte,
-                semanticMattes: semanticMattes,
-                skinMatteCI: skinCI,
-                hairMatteCI: hairCI,
-                portraitMatteCI: portraitCI,
-                metadata: metadata,
-                exposureBiasUsed: exposureBias
+                processedData: processedData, rawDNGData: rawData, bayerBuffer: bayerBuf,
+                depthData: depthData, portraitEffectsMatte: portraitMatte, semanticMattes: semanticMattes,
+                skinMatteCI: skinCI, hairMatteCI: hairCI, portraitMatteCI: portraitCI,
+                metadata: metadata, exposureBiasUsed: exposureBias
             )
         }
         finish(.success(frame))
@@ -377,40 +356,26 @@ private final class FCBracketCaptureProxy: NSObject, AVCapturePhotoCaptureDelega
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        if let error {
-            finish(.failure(error))
-            return
-        }
+        if let error { finish(.failure(error)); return }
         let idx = photo.photoCount - 1
         guard offsets.indices.contains(idx) else { return }
 
         let bayerBuf = photo.isRawPhoto ? FCBayerRAWBuffer.copy(from: photo.pixelBuffer) : nil
-        // Only retain full DNG bytes when bayerBuffer is nil OR on the first reference frame to keep memory low
         let needDNG = photo.isRawPhoto && (bayerBuf == nil || (keepDNGOnFirstOnly && idx == 0))
         let rawData = needDNG ? photo.fileDataRepresentation() : nil
         let procData = photo.isRawPhoto ? nil : photo.fileDataRepresentation()
 
         let frame = FCCapturedFrame(
-            processedData: procData,
-            rawDNGData: rawData,
-            bayerBuffer: bayerBuf,
-            depthData: nil,
-            portraitEffectsMatte: nil,
-            semanticMattes: [],
-            skinMatteCI: nil,
-            hairMatteCI: nil,
-            portraitMatteCI: nil,
-            metadata: photo.metadata,
-            exposureBiasUsed: offsets[idx]
+            processedData: procData, rawDNGData: rawData, bayerBuffer: bayerBuf,
+            depthData: nil, portraitEffectsMatte: nil, semanticMattes: [],
+            skinMatteCI: nil, hairMatteCI: nil, portraitMatteCI: nil,
+            metadata: photo.metadata, exposureBiasUsed: offsets[idx]
         )
         lock.withLock { framesByIndex[idx] = frame }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        if let error {
-            finish(.failure(error))
-            return
-        }
+        if let error { finish(.failure(error)); return }
         let ordered = lock.withLock { offsets.indices.compactMap { framesByIndex[$0] } }
         guard !ordered.isEmpty else {
             finish(.failure(FCCaptureError.bracketFailed("No frames delivered.")))

@@ -10,6 +10,7 @@ public struct PhotoEditorView: View {
 
     @State private var recipe: FCEditRecipe
     @State private var baseLinearImage: CIImage? = nil
+    @State private var loadedFromSceneLinearRAW = false
     @State private var previewUIImage: UIImage? = nil
     @State private var isRendering = false
     @State private var isExporting = false
@@ -23,13 +24,10 @@ public struct PhotoEditorView: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Photo preview
                 ZStack {
                     Color.black
                     if let ui = previewUIImage {
-                        Image(uiImage: ui)
-                            .resizable()
-                            .scaledToFit()
+                        Image(uiImage: ui).resizable().scaledToFit()
                     } else {
                         ProgressView().tint(.yellow)
                     }
@@ -48,7 +46,6 @@ public struct PhotoEditorView: View {
                         .padding(.vertical, 6)
                 }
 
-                // Non-destructive Skin, Texture, Bokeh & Tone Sliders
                 Form {
                     Section("Skin & Texture (iPhone 18 Pro Max Inspired)") {
                         Toggle("Enable Face Smoothing", isOn: $recipe.faceSmoothingEnabled)
@@ -88,8 +85,7 @@ public struct PhotoEditorView: View {
                             HStack {
                                 Spacer()
                                 Image(systemName: "square.and.arrow.down.fill")
-                                Text("Export Edited Photo to iPhone Photos")
-                                    .bold()
+                                Text("Export Edited Photo to iPhone Photos").bold()
                                 Spacer()
                             }
                             .foregroundStyle(.black)
@@ -103,19 +99,12 @@ public struct PhotoEditorView: View {
             .navigationTitle("Edit & Export")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Close") { dismiss() }
-                }
+                ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Preview") {
-                        Task { await refreshPreview() }
-                    }
-                    .disabled(isRendering)
+                    Button("Preview") { Task { await refreshPreview() } }.disabled(isRendering)
                 }
             }
-            .task {
-                await loadOriginal()
-            }
+            .task { await loadOriginal() }
         }
     }
 
@@ -124,36 +113,39 @@ public struct PhotoEditorView: View {
             HStack {
                 Text(label).font(.subheadline)
                 Spacer()
-                Text(String(format: "%.2f", value.wrappedValue))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Text(String(format: "%.2f", value.wrappedValue)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range)
-                .tint(.yellow)
+            Slider(value: value, in: range).tint(.yellow)
         }
     }
 
     private func loadOriginal() async {
         isRendering = true
         defer { isRendering = false }
-        let rawURL = item.rawDNGFileName.map { library.url(for: $0) }
+
+        let preferSingleRAW = (item.modeLabel == "Zero RAW") || (item.pipelineBadge == "Single RAW")
+        let rawURL = preferSingleRAW ? item.rawDNGFileName.map { library.url(for: $0) } : nil
         let origURL = library.url(for: item.originalFileName)
         let dispURL = library.url(for: item.displayFileName)
+        let rawEng = app.rawEngine
 
-        let loaded: CIImage?
-        if let rawURL, let dev = app.rawEngine.developZeroProcess(url: rawURL) {
-            loaded = dev
-        } else if let data = try? Data(contentsOf: origURL),
-                  let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) {
-            loaded = ci
-        } else if let data = try? Data(contentsOf: dispURL),
-                  let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) {
-            loaded = ci
-        } else {
-            loaded = nil
-        }
+        let decoded = await Task.detached(priority: .userInitiated) { () -> (box: FCSendableBox<CIImage>, isLinearRAW: Bool)? in
+            if let rawURL, let dev = rawEng.developZeroProcess(url: rawURL) {
+                return (FCSendableBox(dev), true)
+            }
+            if let data = try? Data(contentsOf: origURL),
+               let ci = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]) {
+                return (FCSendableBox(ci), false)
+            }
+            if let data = try? Data(contentsOf: dispURL),
+               let ci = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]) {
+                return (FCSendableBox(ci), false)
+            }
+            return nil
+        }.value
 
-        baseLinearImage = loaded
+        baseLinearImage = decoded?.box.value
+        loadedFromSceneLinearRAW = decoded?.isLinearRAW ?? false
         await refreshPreview()
     }
 
@@ -162,7 +154,6 @@ public struct PhotoEditorView: View {
         isRendering = true
         defer { isRendering = false }
 
-        // Downscale preview copy to 1200px max edge for instant responsive editing
         let ext = base.extent
         let maxEdge = max(ext.width, ext.height)
         let scale = maxEdge > 1200 ? (1200.0 / maxEdge) : 1.0
@@ -170,14 +161,12 @@ public struct PhotoEditorView: View {
 
         let currentRecipe = recipe
         let engine = app.editorEngine
-        let isLinearRAW = (item.rawDNGFileName != nil)
+        let isLinearRAW = loadedFromSceneLinearRAW
         let scaledBox = FCSendableBox(scaled)
         let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
             let pair = engine.renderPair(
-                linearInput: scaledBox.value,
-                recipe: currentRecipe,
-                preferOpticalMetalBokeh: true,
-                isSceneReferredLinear: isLinearRAW
+                linearInput: scaledBox.value, recipe: currentRecipe,
+                preferOpticalMetalBokeh: true, isSceneReferredLinear: isLinearRAW
             )
             guard let cg = engine.renderer.renderToCGImage(pair.sdrBaseImage) else { return nil }
             return UIImage(cgImage: cg)
@@ -194,20 +183,22 @@ public struct PhotoEditorView: View {
 
         let currentRecipe = recipe
         let engine = app.editorEngine
-        let isLinearRAW = (item.rawDNGFileName != nil)
+        let isLinearRAW = loadedFromSceneLinearRAW
         let baseBox = FCSendableBox(base)
+        let origURL = library.url(for: item.originalFileName)
+        let preserveDepth = item.hasPortraitDepth
 
         let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+            let aux = preserveDepth ? FCStyles3Bridge.readPreservedPortraitAux(from: origURL) : (nil, nil)
             let pair = engine.renderPair(
-                linearInput: baseBox.value,
-                recipe: currentRecipe,
-                preferOpticalMetalBokeh: true,
-                isSceneReferredLinear: isLinearRAW
+                linearInput: baseBox.value, recipe: currentRecipe, depthData: aux.depth,
+                preferOpticalMetalBokeh: true, isSceneReferredLinear: isLinearRAW
             )
             return engine.stylesBridge.encodeHybridHEIC(
                 sdrBaseImage: pair.sdrBaseImage,
-                linearHDRImage: isLinearRAW ? pair.linearHDRImage : nil,
-                embedAdaptiveHDRGainMap: currentRecipe.embedAdaptiveHDRGainMap && isLinearRAW,
+                linearHDRImage: currentRecipe.embedAdaptiveHDRGainMap ? pair.linearHDRImage : nil,
+                depthData: aux.depth, portraitEffectsMatte: aux.portraitMatte,
+                embedAdaptiveHDRGainMap: currentRecipe.embedAdaptiveHDRGainMap,
                 unlockStyles3: currentRecipe.unlockStyles3OnExport
             )
         }.value

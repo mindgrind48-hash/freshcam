@@ -4,6 +4,7 @@ public struct CameraView: View {
     @EnvironmentObject private var app: FCAppState
     @EnvironmentObject private var camera: FCCameraEngine
     @EnvironmentObject private var library: FCPhotoLibraryEngine
+    @Environment(\.scenePhase) private var scenePhase
 
     public init() {}
 
@@ -17,14 +18,16 @@ public struct CameraView: View {
             }
             .ignoresSafeArea()
 
-            // Tap-to-focus reticle
-            if let pt = app.focusReticlePoint {
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.yellow, lineWidth: 1.5)
-                    .frame(width: 68, height: 68)
-                    .position(pt)
-                    .allowsHitTesting(false)
+            ZStack {
+                if let pt = app.focusReticlePoint {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.yellow, lineWidth: 1.5)
+                        .frame(width: 68, height: 68)
+                        .position(pt)
+                }
             }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
 
             VStack(spacing: 0) {
                 topStatusBar
@@ -52,6 +55,9 @@ public struct CameraView: View {
         }
         .onAppear { app.onAppear() }
         .onDisappear { app.onDisappear() }
+        .onChange(of: scenePhase) { _, newPhase in
+            app.handleScenePhase(newPhase)
+        }
         .sheet(isPresented: $app.showingGallery) {
             GalleryView()
                 .environmentObject(app)

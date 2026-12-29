@@ -22,8 +22,6 @@ public struct FCCameraStateSnapshot: Sendable {
     public var activeCaptureRotationAngle: CGFloat = 90.0
 }
 
-/// Nonisolated hardware controller owning `AVCaptureSession` on a dedicated serial `sessionQueue`.
-/// Separating hardware session state from `@MainActor` UI state eliminates Swift 6 actor-isolation races.
 public final class FCCameraController: NSObject, @unchecked Sendable {
     public let session = AVCaptureSession()
     public let photoOutput = AVCapturePhotoOutput()
@@ -41,17 +39,13 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
 
     public var onStateChanged: (@Sendable (FCCameraStateSnapshot) -> Void)?
 
-    public override init() {
-        super.init()
-    }
+    public override init() { super.init() }
 
     public func start(lens: FCLensChoice, isFront: Bool, depthEnabled: Bool) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.configureLocked(lens: lens, isFront: isFront, depthEnabled: depthEnabled)
-            if !self.session.isRunning {
-                self.session.startRunning()
-            }
+            if !self.session.isRunning { self.session.startRunning() }
             self.publishStateLocked()
         }
     }
@@ -59,9 +53,15 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
     public func stop() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if self.session.isRunning {
-                self.session.stopRunning()
-            }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.publishStateLocked()
+        }
+    }
+
+    public func resumeIfConfigured() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured else { return }
+            if !self.session.isRunning { self.session.startRunning() }
             self.publishStateLocked()
         }
     }
@@ -69,10 +69,7 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
     public func reconfigure(lens: FCLensChoice, isFront: Bool, depthEnabled: Bool) async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             sessionQueue.async { [weak self] in
-                guard let self else {
-                    cont.resume()
-                    return
-                }
+                guard let self else { cont.resume(); return }
                 let needsDeviceRebuild = !self.isConfigured ||
                     self.currentIsFront != isFront ||
                     self.currentDepthEnabled != depthEnabled ||
@@ -86,9 +83,7 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
                         self.applyZoomForCurrentLensLocked(device: dev)
                     }
                 }
-                if !self.session.isRunning {
-                    self.session.startRunning()
-                }
+                if !self.session.isRunning { self.session.startRunning() }
                 self.publishStateLocked()
                 cont.resume()
             }
@@ -100,12 +95,8 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
             guard let self else { return }
             self.currentRotationAngle = angle
             if let conn = self.photoOutput.connection(with: .video) {
-                if conn.isVideoRotationAngleSupported(angle) {
-                    conn.videoRotationAngle = angle
-                }
-                if conn.isVideoMirroringSupported {
-                    conn.isVideoMirrored = self.currentIsFront && self.mirrorFront
-                }
+                if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
+                if conn.isVideoMirroringSupported { conn.isVideoMirrored = self.currentIsFront && self.mirrorFront }
             }
         }
     }
@@ -118,7 +109,14 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         stateLock.withLock { currentDevice?.activeFormat.supportedMaxPhotoDimensions ?? [] }
     }
 
-    /// Returns clamped `(CMTime, iso)` for manual Night Sight brackets on the active rear device.
+    public func isCurrentSceneLowLight() -> Bool {
+        stateLock.withLock {
+            guard let dev = currentDevice else { return true }
+            let dur = CMTimeGetSeconds(dev.exposureDuration)
+            return dev.iso >= 250.0 || dur >= (1.0 / 40.0)
+        }
+    }
+
     public func clampedManualBracketExposure(durationSeconds: Double) -> (duration: CMTime, iso: Float)? {
         stateLock.withLock {
             guard let dev = currentDevice, dev.position == .back else { return nil }
@@ -150,8 +148,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Sets `exposureTargetBias` and awaits hardware confirmation.
-    /// Critical for iOS 27 Front TrueDepth Night Sight where `setExposureModeCustom` is ignored by the OS!
     public func setExposureBiasAndWait(_ ev: Float) async -> Float {
         await withCheckedContinuation { (cont: CheckedContinuation<Float, Never>) in
             let gate = FCOneShotContinuation<Float>(cont)
@@ -167,8 +163,8 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
                 let clamped = FCMath.clamp(ev, min: dev.minExposureTargetBias, max: dev.maxExposureTargetBias)
                 do {
                     try dev.lockForConfiguration()
-                    dev.setExposureTargetBias(clamped) { _ in
-                        self.publishStateLocked()
+                    dev.setExposureTargetBias(clamped) { [weak self] _ in
+                        self?.sessionQueue.async { self?.publishStateLocked() }
                         gate.resume(returning: prev)
                     }
                     dev.unlockForConfiguration()
@@ -180,7 +176,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Sets custom exposure duration & ISO on physical rear cameras (for Back Night Sight manual shutter).
     public func setManualExposureAndWait(durationSeconds: Double, targetISO: Float? = nil) async -> Bool {
         await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             let gate = FCOneShotContinuation<Bool>(cont)
@@ -202,13 +197,12 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
                 if let targetISO {
                     isoVal = FCMath.clamp(targetISO, min: dev.activeFormat.minISO, max: dev.activeFormat.maxISO)
                 } else {
-                    // Automatically scale ISO cleanly for dark scenes without blowing shadows
                     isoVal = FCMath.clamp(max(dev.iso, 400), min: dev.activeFormat.minISO, max: min(dev.activeFormat.maxISO, 3200))
                 }
                 do {
                     try dev.lockForConfiguration()
-                    dev.setExposureModeCustom(duration: cmDur, iso: isoVal) { _ in
-                        self.publishStateLocked()
+                    dev.setExposureModeCustom(duration: cmDur, iso: isoVal) { [weak self] _ in
+                        self?.sessionQueue.async { self?.publishStateLocked() }
                         gate.resume(returning: true)
                     }
                     dev.unlockForConfiguration()
@@ -237,14 +231,18 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         }
     }
 
-    // MARK: - Session Configuration (Serial Queue Only)
-
     private func configureLocked(lens: FCLensChoice, isFront: Bool, depthEnabled: Bool) {
         session.beginConfiguration()
-        defer { session.commitConfiguration() }
 
-        // ALWAYS start from `.photo` preset so iOS 26/27 exposes genuine 14-bit Bayer RAW!
-        session.sessionPreset = .photo
+        if !depthEnabled && session.outputs.contains(photoOutput) {
+            photoOutput.enabledSemanticSegmentationMatteTypes = []
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
+            photoOutput.isDepthDataDeliveryEnabled = false
+        }
+
+        if session.canSetSessionPreset(.photo) {
+            session.sessionPreset = .photo
+        }
 
         if let existing = activeInput {
             session.removeInput(existing)
@@ -256,6 +254,7 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
               session.canAddInput(input) else {
             FCLogger.camera.error("Could not configure camera input for lens=\(lens.rawValue) front=\(isFront)")
             isConfigured = false
+            session.commitConfiguration()
             return
         }
 
@@ -266,10 +265,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         currentDepthEnabled = depthEnabled
         stateLock.withLock { currentDevice = device }
 
-        // CRITICAL iOS 26/27 Bayer RAW Rule:
-        // - When `depthEnabled == false` on back cameras, DO NOT overwrite `device.activeFormat`,
-        //   because assigning `activeFormat` flips `sessionPreset` to `.inputPriority` and hides Bayer RAW!
-        // - When `depthEnabled == true` (Portrait mode), pick a format with supported depth data formats.
         if depthEnabled {
             configureDepthFormatLocked(for: device)
         } else if session.canSetSessionPreset(.photo) {
@@ -281,7 +276,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         }
 
         photoOutput.maxPhotoQualityPrioritization = .quality
-        // Never enable Apple ProRAW during Bayer RAW sessions so `availableRawPhotoPixelFormatTypes` prioritizes 14-bit Bayer
         photoOutput.isAppleProRAWEnabled = false
         photoOutput.isLivePhotoCaptureEnabled = false
         photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
@@ -294,15 +288,11 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
             ? photoOutput.availableSemanticSegmentationMatteTypes
             : []
 
-        // Set output max dimensions from activeFormat
         if let maxDim = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
             Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
         }), maxDim.width > 0 {
             photoOutput.maxPhotoDimensions = maxDim
         }
-
-        // Apply exact lens zoom (including `.builtInTripleCamera` virtualDeviceSwitchOverVideoZoomFactors for 4x Portrait!)
-        applyZoomForCurrentLensLocked(device: device)
 
         if let conn = photoOutput.connection(with: .video) {
             if conn.isVideoRotationAngleSupported(currentRotationAngle) {
@@ -313,15 +303,28 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
             }
         }
 
+        session.commitConfiguration()
+
+        // Apply zoom AFTER commitConfiguration() so format/preset changes never reset 4x Portrait to 0.5x!
+        applyZoomForCurrentLensLocked(device: device)
         isConfigured = true
     }
 
     private func configureDepthFormatLocked(for device: AVCaptureDevice) {
         let depthFormats = device.formats.filter { !$0.supportedDepthDataFormats.isEmpty }
-        guard let best = depthFormats.max(by: { a, b in
+        let photo43 = depthFormats.filter { fmt in
+            let d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            guard d.height > 0 else { return false }
+            return abs((Double(d.width) / Double(d.height)) - (4.0 / 3.0)) < 0.08
+        }
+        let pool = photo43.isEmpty ? depthFormats : photo43
+        guard let best = pool.max(by: { a, b in
             let am = a.supportedMaxPhotoDimensions.map { Int64($0.width) * Int64($0.height) }.max() ?? 0
             let bm = b.supportedMaxPhotoDimensions.map { Int64($0.width) * Int64($0.height) }.max() ?? 0
-            return am < bm
+            if am != bm { return am < bm }
+            let av = CMVideoFormatDescriptionGetDimensions(a.formatDescription)
+            let bv = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
+            return Int64(av.width) * Int64(av.height) < Int64(bv.width) * Int64(bv.height)
         }) else { return }
 
         let bestDepth = best.supportedDepthDataFormats.max { a, b in
@@ -358,7 +361,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         }
 
         if depthEnabled {
-            // Virtual triple camera delivers real stereo depth + face/skin/hair mattes across 0.5x, 1x, 2x, AND 4x (100mm)!
             let depthTypes: [AVCaptureDevice.DeviceType] = [
                 .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInLiDARDepthCamera
             ]
@@ -370,21 +372,17 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
             }
         }
 
-        // Non-depth mode: ALWAYS pick the exact SINGLE PHYSICAL LENS for genuine 12MP Bayer RAW!
         let desired = physicalDeviceType(for: lens)
         return AVCaptureDevice.default(desired, for: .video, position: .back)
             ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
     }
 
-    /// Maps `0.5x / 1x / 2x / 4x` accurately onto either a single physical lens OR
-    /// `.builtInTripleCamera` using `virtualDeviceSwitchOverVideoZoomFactors`!
     private func applyZoomForCurrentLensLocked(device: AVCaptureDevice) {
         let targetZoom: CGFloat
         if device.position == .front {
             targetZoom = max(1.0, device.minAvailableVideoZoomFactor)
         } else if device.isVirtualDevice {
             let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
-            // On iPhone 17 Pro Max triple camera: 1.0 = 0.5x UltraWide, switches[0] (~2.0) = 1x Main, switches[1] (~8.0) = 4x 100mm Telephoto
             let mainSwitch = switches.first ?? 2.0
             let teleSwitch = switches.count >= 2 ? switches[1] : (mainSwitch * 4.0)
             switch currentLens {
@@ -394,7 +392,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
             case .tele4x: targetZoom = teleSwitch
             }
         } else {
-            // Single physical lens
             switch currentLens {
             case .crop2x: targetZoom = 2.0
             default: targetZoom = max(1.0, device.minAvailableVideoZoomFactor)
@@ -447,29 +444,21 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
     }
 }
 
-/// Thread-safe one-shot CheckedContinuation guard (safe under Swift 6 strict concurrency).
 public final class FCOneShotContinuation<T: Sendable>: @unchecked Sendable {
     private let lock = FCLock()
     private var resumed = false
     private let continuation: CheckedContinuation<T, Never>
-
-    public init(_ continuation: CheckedContinuation<T, Never>) {
-        self.continuation = continuation
-    }
-
+    public init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
     public func resume(returning value: T) {
         let shouldResume = lock.withLock { () -> Bool in
             guard !resumed else { return false }
             resumed = true
             return true
         }
-        if shouldResume {
-            continuation.resume(returning: value)
-        }
+        if shouldResume { continuation.resume(returning: value) }
     }
 }
 
-/// `@MainActor` ObservableObject view-model bridging `FCCameraController` and `RotationCoordinator` to SwiftUI.
 @MainActor
 public final class FCCameraEngine: ObservableObject {
     public let controller = FCCameraController()
@@ -485,20 +474,19 @@ public final class FCCameraEngine: ObservableObject {
     private var previewRotObs: NSKeyValueObservation?
 
     public weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer? {
-        didSet {
-            refreshRotationCoordinator()
-        }
+        didSet { refreshRotationCoordinator() }
     }
 
     public init() {
         controller.onStateChanged = { [weak self] snap in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let lensChanged = (self.state.isFrontCamera != snap.isFrontCamera) ||
+                let needsCoordRefresh = (self.rotationCoordinator == nil) ||
+                    (self.state.isFrontCamera != snap.isFrontCamera) ||
                     (self.state.isDepthSessionActive != snap.isDepthSessionActive) ||
                     (self.state.activeLens != snap.activeLens)
                 self.state = snap
-                if lensChanged {
+                if needsCoordRefresh {
                     self.refreshRotationCoordinator()
                 }
             }
@@ -527,30 +515,16 @@ public final class FCCameraEngine: ObservableObject {
         refreshRotationCoordinator()
     }
 
-    public func stop() {
-        controller.stop()
-    }
-
-    public func focusAndExpose(at devicePoint: CGPoint) {
-        controller.focusAndExpose(at: devicePoint)
-    }
-
-    public func setExposureBiasAndWait(_ ev: Float) async -> Float {
-        await controller.setExposureBiasAndWait(ev)
-    }
-
+    public func stop() { controller.stop() }
+    public func resumeIfConfigured() { controller.resumeIfConfigured() }
+    public func focusAndExpose(at devicePoint: CGPoint) { controller.focusAndExpose(at: devicePoint) }
+    public func setExposureBiasAndWait(_ ev: Float) async -> Float { await controller.setExposureBiasAndWait(ev) }
     public func setManualExposureAndWait(durationSeconds: Double, targetISO: Float? = nil) async -> Bool {
         await controller.setManualExposureAndWait(durationSeconds: durationSeconds, targetISO: targetISO)
     }
-
-    public func restoreContinuousAutoExposure() {
-        controller.restoreContinuousAutoExposure()
-    }
-
-    public func supportedMaxPhotoDimensions() -> [CMVideoDimensions] {
-        controller.supportedMaxPhotoDimensions()
-    }
-
+    public func restoreContinuousAutoExposure() { controller.restoreContinuousAutoExposure() }
+    public func supportedMaxPhotoDimensions() -> [CMVideoDimensions] { controller.supportedMaxPhotoDimensions() }
+    public func isCurrentSceneLowLight() -> Bool { controller.isCurrentSceneLowLight() }
     public func clampedManualBracketExposure(durationSeconds: Double) -> (duration: CMTime, iso: Float)? {
         controller.clampedManualBracketExposure(durationSeconds: durationSeconds)
     }

@@ -4,8 +4,6 @@ import UIKit
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Non-destructive local vault (`FreshCamVault`) + zero-reencode `PHAssetCreationRequest` Photos exporter.
-/// Saving raw HEIC bytes directly ensures Apple Adaptive HDR Gain Map, Depth, Mattes, and Styles 3 boxes stay intact!
 @MainActor
 public final class FCPhotoLibraryEngine: ObservableObject {
     @Published public private(set) var items: [FCVaultItem] = []
@@ -76,29 +74,19 @@ public final class FCPhotoLibraryEngine: ObservableObject {
         }
 
         let item = FCVaultItem(
-            id: id,
-            createdAt: Date(),
-            displayFileName: dispName,
-            originalFileName: origName,
-            rawDNGFileName: rawName,
-            modeLabel: modeLabel,
-            lensLabel: lensLabel,
-            pipelineBadge: pipelineBadge,
-            hasHDRGainMap: hasHDRGainMap,
-            hasPortraitDepth: hasPortraitDepth,
-            hasStyles3: hasStyles3,
-            recipe: recipe,
-            photoKitLocalIdentifier: localID
+            id: id, createdAt: Date(), displayFileName: dispName,
+            originalFileName: origName, rawDNGFileName: rawName,
+            modeLabel: modeLabel, lensLabel: lensLabel, pipelineBadge: pipelineBadge,
+            hasHDRGainMap: hasHDRGainMap, hasPortraitDepth: hasPortraitDepth,
+            hasStyles3: hasStyles3, recipe: recipe, photoKitLocalIdentifier: localID
         )
 
         items.insert(item, at: 0)
         persistIndex()
-        latestThumbnail = UIImage(data: displayHEIC)
+        latestThumbnail = thumbnail(for: item) ?? UIImage(data: displayHEIC)
         return item
     }
 
-    /// Updates a vault item's display image & recipe and exports the freshly rendered HEIC
-    /// (with Skin/Texture + Adaptive HDR Gain Map + Styles 3) directly to the main iPhone Photos gallery!
     public func updateAndExportToPhotos(
         item: FCVaultItem,
         exported: FCExportedHEIC,
@@ -124,17 +112,14 @@ public final class FCPhotoLibraryEngine: ObservableObject {
 
     public func delete(_ item: FCVaultItem) {
         items.removeAll { $0.id == item.id }
+        thumbnailCache.removeValue(forKey: item.id)
         persistIndex()
         try? FileManager.default.removeItem(at: url(for: item.displayFileName))
         try? FileManager.default.removeItem(at: url(for: item.originalFileName))
-        if let raw = item.rawDNGFileName {
-            try? FileManager.default.removeItem(at: url(for: raw))
-        }
+        if let raw = item.rawDNGFileName { try? FileManager.default.removeItem(at: url(for: raw)) }
         refreshLatestThumbnail()
     }
 
-    /// Saves raw HEIC bytes byte-for-byte via `PHAssetCreationRequest` so iOS NEVER re-encodes
-    /// and strips Adaptive HDR Gain Maps, Portrait Depth, Semantic Mattes, or Styles 3 boxes!
     public func exportHEICToSystemPhotos(data: Data, pairedDNG: Data?) async -> String? {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
@@ -179,11 +164,7 @@ public final class FCPhotoLibraryEngine: ObservableObject {
     }
 
     private func refreshLatestThumbnail() {
-        guard let first = items.first,
-              let data = try? Data(contentsOf: url(for: first.displayFileName)) else {
-            latestThumbnail = nil
-            return
-        }
-        latestThumbnail = UIImage(data: data)
+        guard let first = items.first else { latestThumbnail = nil; return }
+        latestThumbnail = thumbnail(for: first)
     }
 }

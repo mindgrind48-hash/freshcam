@@ -75,9 +75,6 @@ public enum FCMath {
         Swift.min(Swift.max(value, lo), hi)
     }
 
-    /// Generates bracket EV offsets for HDR+ or HDR+ Enhanced.
-    /// - HDR+: constant highlight-safe underexposure (-1.5 EV) so all frames align cleanly.
-    /// - HDR+ Enhanced: short highlight-safe reference frames (-1.5 EV) + long shadow-clean frames (+1.5 EV).
     public static func exposureSchedule(mode: FCHDRMode, count: Int) -> [Float] {
         let n = clamp(count, min: 3, max: 12)
         switch mode {
@@ -86,8 +83,6 @@ public enum FCMath {
         case .hdrPlus:
             return Array(repeating: Float(-1.5), count: n)
         case .hdrEnhanced:
-            // First ~70% are short highlight-safe frames (index 0 is reference);
-            // remaining ~30% are long shadow-clean frames (+1.5 EV to +2.0 EV).
             let longCount = max(1, min(3, n / 3))
             let shortCount = max(2, n - longCount)
             var schedule = Array(repeating: Float(-1.5), count: shortCount)
@@ -99,7 +94,19 @@ public enum FCMath {
         }
     }
 
-    /// Splits a total EV schedule into hardware-legal batches (<= maxBatchSize per AVFoundation call).
+    /// Night Sight EV schedule: never underexposes at -1.5 EV in dark scenes.
+    public static func nightExposureSchedule(count: Int) -> [Float] {
+        let n = clamp(count, min: 3, max: 12)
+        let longCount = max(1, min(4, n / 2))
+        let baseCount = max(2, n - longCount)
+        var schedule = Array(repeating: Float(0.0), count: baseCount)
+        for i in 0..<longCount {
+            let ev: Float = (i >= longCount / 2) ? 2.0 : 1.5
+            schedule.append(ev)
+        }
+        return schedule
+    }
+
     public static func chunkSchedule(_ offsets: [Float], maxBatchSize: Int) -> [[Float]] {
         let cap = max(1, maxBatchSize)
         var chunks: [[Float]] = []
@@ -126,16 +133,8 @@ public enum FCMath {
 
 @MainActor
 public enum FCHaptics {
-    public static func shutter() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-    }
-    public static func tick() {
-        UISelectionFeedbackGenerator().selectionChanged()
-    }
-    public static func success() {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-    }
-    public static func error() {
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
-    }
+    public static func shutter() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    public static func tick() { UISelectionFeedbackGenerator().selectionChanged() }
+    public static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+    public static func error() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
 }

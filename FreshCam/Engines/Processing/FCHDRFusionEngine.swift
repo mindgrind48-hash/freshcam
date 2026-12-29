@@ -66,7 +66,7 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
         // 3. Processed HEIC / Front camera 16-bit half-float multi-frame merge
         let pairedProcessed: [(frame: FCCapturedFrame, image: CIImage)] = frames.compactMap { frame in
             if let data = frame.processedData,
-               let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) {
+               let ci = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]) {
                 return (frame, ci)
             }
             if let dng = frame.rawDNGData,
@@ -299,7 +299,7 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
             width: UInt32(w),
             height: UInt32(h),
             cfaPattern: first.pattern.rawValue,
-            highlightCeiling: (scales.max() ?? 1.0) * 0.96,
+            highlightCeiling: 0.98,
             wbR: cal.whiteBalanceGains.x,
             wbG: cal.whiteBalanceGains.y,
             wbB: cal.whiteBalanceGains.z,

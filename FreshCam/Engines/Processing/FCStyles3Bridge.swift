@@ -12,11 +12,6 @@ public struct FCExportedHEIC: Sendable {
     public let statusNote: String
 }
 
-/// Hybrid Apple Adaptive HDR + Depth/Mattes + iOS 27 Styles 3 (`StylePortCore` / Shalielie) Exporter.
-/// 1. Uses Core Image `heifRepresentation` with `.hdrImage` (iOS 18+ ISO 21496-1 Adaptive HDR Gain Map),
-///    `.avDepthData`, `.avPortraitEffectsMatte`, and `.avSemanticSegmentationMattes` in a single native HEIC pass.
-/// 2. When `StylePortCore` is bundled (`-DHAS_STYLE_PORT_CORE`), patches the HEIC ISO-BMFF graph in-place
-///    so iOS 27 Photos unlocks native Styles 3 controls (Soft Skin, Glow, Film, Grain) without re-encoding!
 public final class FCStyles3Bridge: @unchecked Sendable {
     private let renderer: FCMetalRenderer
 
@@ -34,7 +29,6 @@ public final class FCStyles3Bridge: @unchecked Sendable {
         embedAdaptiveHDRGainMap: Bool = true,
         unlockStyles3: Bool = true
     ) -> FCExportedHEIC? {
-        // Normalize EXIF orientation to 1 because CI pipeline pixels are already upright
         var cleanMeta = metadata
         cleanMeta[kCGImagePropertyOrientation as String] = 1
         var tiff = (cleanMeta[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
@@ -86,18 +80,26 @@ public final class FCStyles3Bridge: @unchecked Sendable {
                 styles3Applied = true
                 status += " + Styles 3"
             } else {
-                let portOptions = StylePortOptions(
-                    analyzePhoto: true,
-                    texture: true,
-                    livePhoto: false,
-                    sdr: true,
-                    converted: (elig == .unsupported),
-                    detectPeople: true
+                let primaryOpts = StylePortOptions(
+                    analyzePhoto: true, texture: true, livePhoto: false,
+                    sdr: true, converted: (elig == .unsupported), detectPeople: true
                 )
-                if let patched = try? porter.patch(heicData, options: portOptions) {
+                if let patched = try? porter.patch(heicData, options: primaryOpts) {
                     heicData = patched.data
                     styles3Applied = true
                     status += " + Styles 3 (\(patched.report.mode.rawValue))"
+                } else {
+                    let fallbackOpts = StylePortOptions(
+                        analyzePhoto: true, texture: true, livePhoto: false,
+                        sdr: true, converted: true, detectPeople: true
+                    )
+                    if let patched = try? porter.patch(heicData, options: fallbackOpts) {
+                        heicData = patched.data
+                        styles3Applied = true
+                        status += " + Styles 3 (\(patched.report.mode.rawValue))"
+                    } else {
+                        FCLogger.storage.warning("StylePortCore skipped patching HEIC (\(heicData.count) bytes).")
+                    }
                 }
             }
         }
@@ -110,5 +112,20 @@ public final class FCStyles3Bridge: @unchecked Sendable {
             hasStyles3: styles3Applied,
             statusNote: status
         )
+    }
+
+    public static func readPreservedPortraitAux(from heicURL: URL) -> (depth: AVDepthData?, portraitMatte: AVPortraitEffectsMatte?) {
+        guard let src = CGImageSourceCreateWithURL(heicURL as CFURL, nil) else { return (nil, nil) }
+        var depth: AVDepthData? = nil
+        if let dispDict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeDisparity) as? [AnyHashable: Any] {
+            depth = try? AVDepthData(fromDictionaryRepresentation: dispDict)
+        } else if let depthDict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeDepth) as? [AnyHashable: Any] {
+            depth = try? AVDepthData(fromDictionaryRepresentation: depthDict)
+        }
+        var matte: AVPortraitEffectsMatte? = nil
+        if let matteDict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypePortraitEffectsMatte) as? [AnyHashable: Any] {
+            matte = try? AVPortraitEffectsMatte(fromDictionaryRepresentation: matteDict)
+        }
+        return (depth, matte)
     }
 }
