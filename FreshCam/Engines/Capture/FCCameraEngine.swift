@@ -305,7 +305,6 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
 
         session.commitConfiguration()
 
-        // Apply zoom AFTER commitConfiguration() so format/preset changes never reset 4x Portrait to 0.5x!
         applyZoomForCurrentLensLocked(device: device)
         isConfigured = true
     }

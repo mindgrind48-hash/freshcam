@@ -79,26 +79,29 @@ public final class FCStyles3Bridge: @unchecked Sendable {
             if elig == .alreadyStyled {
                 styles3Applied = true
                 status += " + Styles 3"
-            } else {
-                let primaryOpts = StylePortOptions(
+            } else if elig != .unsupported {
+                let directOpts = StylePortOptions(
                     analyzePhoto: true, texture: true, livePhoto: false,
-                    sdr: true, converted: (elig == .unsupported), detectPeople: true
+                    sdr: true, converted: false, detectPeople: true
                 )
-                if let patched = try? porter.patch(heicData, options: primaryOpts) {
+                if let patched = try? porter.patch(heicData, options: directOpts) {
                     heicData = patched.data
                     styles3Applied = true
                     status += " + Styles 3 (\(patched.report.mode.rawValue))"
-                } else {
-                    let fallbackOpts = StylePortOptions(
+                }
+            }
+
+            if !styles3Applied && !embeddedDepth {
+                if let tiledHEIC = try? RasterImport.convertedForPort(heicData, captureDate: Date(), allowSDR: true) {
+                    let convOpts = StylePortOptions(
                         analyzePhoto: true, texture: true, livePhoto: false,
                         sdr: true, converted: true, detectPeople: true
                     )
-                    if let patched = try? porter.patch(heicData, options: fallbackOpts) {
+                    if let patched = try? porter.patch(tiledHEIC, options: convOpts) {
                         heicData = patched.data
+                        embeddedHDR = false
                         styles3Applied = true
-                        status += " + Styles 3 (\(patched.report.mode.rawValue))"
-                    } else {
-                        FCLogger.storage.warning("StylePortCore skipped patching HEIC (\(heicData.count) bytes).")
+                        status = "Styles 3 HEIC (Soft Skin/Texture)"
                     }
                 }
             }

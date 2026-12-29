@@ -154,6 +154,7 @@ public final class FCAppState: ObservableObject {
             let dims = camera.supportedMaxPhotoDimensions()
             let lensLabel = req.isFrontCamera ? "Front" : "\(req.lens.rawValue) (\(req.lens.focalLabel))"
 
+            // MODE 1: ZERO-PROCESS BAYER RAW
             if req.mode == .rawZero {
                 captureProgress = FCCaptureProgress(stage: "Capturing 12MP Bayer RAW…", fraction: 0.35)
                 let frame = try await captureEngine.captureSinglePhoto(
@@ -179,7 +180,7 @@ public final class FCAppState: ObservableObject {
                 let baseBox = FCSendableBox(baseLinear)
                 let frameBox = FCSendableBox(frame)
                 let rec = zeroRecipe
-                guard let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+                let rawExported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
                     let pair = engine.renderPair(linearInput: baseBox.value, recipe: rec, isSceneReferredLinear: isRAW)
                     return engine.stylesBridge.encodeHybridHEIC(
                         sdrBaseImage: pair.sdrBaseImage,
@@ -188,7 +189,8 @@ public final class FCAppState: ObservableObject {
                         embedAdaptiveHDRGainMap: rec.embedAdaptiveHDRGainMap,
                         unlockStyles3: rec.unlockStyles3OnExport
                     )
-                }.value else { throw FCCaptureError.encodingFailed }
+                }.value
+                guard let exported = rawExported else { throw FCCaptureError.encodingFailed }
 
                 let origData = frame.rawDNGData ?? frame.processedData ?? exported.data
                 let origExt = (frame.rawDNGData != nil) ? "dng" : "heic"
@@ -204,6 +206,7 @@ public final class FCAppState: ObservableObject {
                 return
             }
 
+            // MODE 2: PORTRAIT
             if req.mode == .portrait {
                 captureProgress = FCCaptureProgress(stage: "Capturing \(lensLabel) Portrait Depth…", fraction: 0.30)
                 let depthFrame = try await captureEngine.captureSinglePhoto(
@@ -220,7 +223,7 @@ public final class FCAppState: ObservableObject {
                 let baseBox = FCSendableBox(baseCI)
                 let dfBox = FCSendableBox(depthFrame)
                 let rec = req.recipe
-                guard let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+                let portraitExported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
                     let df = dfBox.value
                     let pair = engine.renderPair(
                         linearInput: baseBox.value, recipe: rec, depthData: df.depthData,
@@ -238,7 +241,8 @@ public final class FCAppState: ObservableObject {
                         embedAdaptiveHDRGainMap: rec.embedAdaptiveHDRGainMap,
                         unlockStyles3: rec.unlockStyles3OnExport
                     )
-                }.value else { throw FCCaptureError.encodingFailed }
+                }.value
+                guard let exported = portraitExported else { throw FCCaptureError.encodingFailed }
 
                 _ = try await library.saveNewCapture(
                     displayHEIC: exported.data, originalData: procData, originalExtension: "heic",
@@ -252,6 +256,7 @@ public final class FCAppState: ObservableObject {
                 return
             }
 
+            // MODE 3: NIGHT SIGHT
             if req.mode == .nightSight {
                 let targetCount = req.frameCount.rawValue
                 var appliedFrontBias = false
@@ -322,8 +327,8 @@ public final class FCAppState: ObservableObject {
                     ) else { return nil }
                     return (nightOut, exported)
                 }.value
-
                 guard let processedNight else { throw FCCaptureError.encodingFailed }
+
                 let nightOut = processedNight.out
                 let exported = processedNight.exported
                 let badge = req.combinePortraitWithNightSight ? "\(nightOut.summary) + Portrait" : nightOut.summary
@@ -341,6 +346,7 @@ public final class FCAppState: ObservableObject {
                 return
             }
 
+            // MODE 4: PHOTO (Off / HDR+ / HDR+ Enhanced)
             let linearHDR: CIImage
             let refMeta: [String: Any]
             let savedDNG: Data?
@@ -380,9 +386,11 @@ public final class FCAppState: ObservableObject {
                 captureProgress = FCCaptureProgress(stage: "Bayer RCD Merge & Highlight Recovery…", fraction: 0.70)
                 let hEngine = hdrEngine
                 let modeForMerge = req.hdrMode
-                guard let merged = await Task.detached(priority: .userInitiated) {
+                let mergedOutput = await Task.detached(priority: .userInitiated) { () -> FCHDRFusionOutput? in
                     hEngine.mergeBurst(frames: frames, hdrMode: modeForMerge)
-                }.value else { throw FCCaptureError.encodingFailed }
+                }.value
+                guard let merged = mergedOutput else { throw FCCaptureError.encodingFailed }
+
                 linearHDR = merged.linearHDRImage
                 let bestRef = frames.first(where: { $0.rawDNGData != nil }) ?? frames.first
                 refMeta = bestRef?.metadata ?? [:]
@@ -396,7 +404,7 @@ public final class FCAppState: ObservableObject {
             let hdrBox = FCSendableBox(linearHDR)
             let metaBox = FCSendableBox(refMeta)
             let rec = req.recipe
-            guard let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+            let photoExported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
                 let pair = eEngine.renderPair(
                     linearInput: hdrBox.value, recipe: rec, isSceneReferredLinear: isSceneLinear
                 )
@@ -407,7 +415,8 @@ public final class FCAppState: ObservableObject {
                     embedAdaptiveHDRGainMap: rec.embedAdaptiveHDRGainMap,
                     unlockStyles3: rec.unlockStyles3OnExport
                 )
-            }.value else { throw FCCaptureError.encodingFailed }
+            }.value
+            guard let exported = photoExported else { throw FCCaptureError.encodingFailed }
 
             let origData = (!isMultiFrameMerge ? savedDNG : nil) ?? exported.data
             let origExt = (!isMultiFrameMerge && savedDNG != nil) ? "dng" : "heic"

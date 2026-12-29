@@ -2,8 +2,6 @@ import Foundation
 import OSLog
 import UIKit
 
-/// Synchronous scoped lock wrapper — safe to call from Swift 6 `async` contexts
-/// without triggering `NS_SWIFT_UNAVAILABLE_FROM_ASYNC` on Xcode 27.3 / iOS 27 SDK.
 public final class FCLock: @unchecked Sendable {
     private let lock = NSLock()
     public init() {}
@@ -16,13 +14,11 @@ public final class FCLock: @unchecked Sendable {
     }
 }
 
-/// Explicit `@unchecked Sendable` transport wrapper for immutable or ownership-transferred objects.
 public final class FCSendableBox<Value>: @unchecked Sendable {
     public let value: Value
     public init(_ value: Value) { self.value = value }
 }
 
-/// Thread-safe mutable value box for crossing Swift 6 `@Sendable` callback boundaries without captured `var` errors.
 public final class FCValueBox<Value: Sendable>: @unchecked Sendable {
     private let lock = FCLock()
     private var storage: Value
@@ -31,7 +27,6 @@ public final class FCValueBox<Value: Sendable>: @unchecked Sendable {
     public func get() -> Value { lock.withLock { storage } }
 }
 
-/// Thread-safe one-shot throwing continuation guard (prevents double-resume on watchdog timeout).
 public final class FCThrowingContinuationGate<T: Sendable>: @unchecked Sendable {
     private let lock = FCLock()
     private var resumed = false
@@ -47,7 +42,6 @@ public final class FCThrowingContinuationGate<T: Sendable>: @unchecked Sendable 
     }
 }
 
-/// Swift 6 Sendable wrapper around `DispatchWorkItem` for capture timeout watchdogs.
 public final class FCWatchdog: @unchecked Sendable {
     private let workItem: DispatchWorkItem
     public init(after seconds: TimeInterval, onTimeout: @escaping @Sendable () -> Void) {
@@ -55,9 +49,7 @@ public final class FCWatchdog: @unchecked Sendable {
         self.workItem = item
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds, execute: item)
     }
-    public func cancel() {
-        workItem.cancel()
-    }
+    public func cancel() { workItem.cancel() }
 }
 
 public enum FCLogger {
@@ -94,7 +86,6 @@ public enum FCMath {
         }
     }
 
-    /// Night Sight EV schedule: never underexposes at -1.5 EV in dark scenes.
     public static func nightExposureSchedule(count: Int) -> [Float] {
         let n = clamp(count, min: 3, max: 12)
         let longCount = max(1, min(4, n / 2))

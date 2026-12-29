@@ -188,7 +188,7 @@ public struct PhotoEditorView: View {
         let origURL = library.url(for: item.originalFileName)
         let preserveDepth = item.hasPortraitDepth
 
-        let exported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+        let exportedResult = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
             let aux = preserveDepth ? FCStyles3Bridge.readPreservedPortraitAux(from: origURL) : (nil, nil)
             let pair = engine.renderPair(
                 linearInput: baseBox.value, recipe: currentRecipe, depthData: aux.depth,
@@ -203,7 +203,7 @@ public struct PhotoEditorView: View {
             )
         }.value
 
-        guard let exported else {
+        guard let exported = exportedResult else {
             statusBanner = "Export encoding failed."
             FCHaptics.error()
             return
