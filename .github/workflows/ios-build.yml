@@ -1,0 +1,187 @@
+name: FreshCam iOS Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      enable_styles3_vendor:
+        description: "Bundle StylePortCore (Styles 3 Soft Skin/Texture/Grain) during build"
+        required: false
+        default: "true"
+        type: string
+      create_release:
+        description: "Publish GitHub Release with FreshCam.ipa"
+        required: false
+        default: "false"
+        type: string
+
+concurrency:
+  group: freshcam-linux-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-package:
+    name: Build & Package FreshCam.ipa (Linux ARM64 + iDroid Xcode 27.3)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ARM64 Linux runner
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "aarch64"
+          echo "Confirmed Linux ARM64 runner: $(uname -m)"
+
+      - name: Vendor StylePortCore (iOS 27 Styles 3 Soft Skin / Texture / Grain)
+        if: ${{ github.event.inputs.enable_styles3_vendor != 'false' }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "Vendor/StylePortCore" ]; then
+            echo "Fetching verified StylePortCore sources & profiles..."
+            if git clone --depth 1 https://github.com/mindgrind48-hash/opcamera.git /tmp/styleport_src; then
+              if [ -d "/tmp/styleport_src/Vendor/StylePortCore" ]; then
+                mkdir -p Vendor
+                cp -R /tmp/styleport_src/Vendor/StylePortCore Vendor/StylePortCore
+                [ -f /tmp/styleport_src/NOTICE.md ] && cp /tmp/styleport_src/NOTICE.md NOTICE.md
+              fi
+              rm -rf /tmp/styleport_src
+            else
+              echo "WARNING: Could not fetch StylePortCore; building without HAS_STYLE_PORT_CORE."
+            fi
+          fi
+          if [ -d "Vendor/StylePortCore" ] && find Vendor/StylePortCore -name "*.swift" | grep -q .; then
+            python3 scripts/enable_styleport.py
+          fi
+
+      - name: Download and verify XcodeGen 2.48.0
+        run: |
+          set -euo pipefail
+          mkdir -p .tools
+          curl -fL --retry 3 --retry-delay 2             -o .tools/xcodegen.zip             https://github.com/yonaskolb/XcodeGen/releases/download/2.48.0/xcodegen.zip
+          echo "620c9f0dc10849f94728ab5df52d225ebab8187439dd6fee1925e59e80dff892  .tools/xcodegen.zip" | sha256sum -c -
+          unzip -qo .tools/xcodegen.zip -d .tools
+          find .tools -type f -name xcodegen -exec chmod +x {} \;
+          test -n "$(find .tools -type f -name xcodegen -print -quit)"
+
+      - name: Generate project, compile Metal and build unsigned iOS app via iDroid
+        id: idroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          toolchain-tag: toolchain-xcode-27.3
+          toolchain-asset: xcode-27.3-trimmed.tar.zst
+          toolchain-extras-asset: xcode-27.3-metal.tar.zst
+          xcode-version: Xcode 27.3
+          command: |
+            set -e
+            export USER=root LOGNAME=root HOME=/var/root
+            cd /work/workspace
+            mkdir -p build/CI
+            echo "=== iDroid Xcode version ==="
+            xcodebuild -version | tee build/CI/xcode-version.txt
+            echo "=== Installed SDKs ==="
+            xcodebuild -showsdks | tee build/CI/xcode-sdks.txt
+            echo "=== Generate FreshCam.xcodeproj ==="
+            XCG="$(find /work/workspace/.tools -type f -name xcodegen -print -quit)"
+            test -n "$XCG"
+            "$XCG" generate --spec project.yml
+            test -d FreshCam.xcodeproj
+            echo "=== Verify Metal shader compilation ==="
+            xcrun -sdk iphonesimulator metal --version
+            xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator FreshCam/Shaders/FCShaders.metal -o build/CI/FCShaders_sim.air > build/CI/metal-simulator.log 2>&1 || { cat build/CI/metal-simulator.log; exit 65; }
+            xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 FreshCam/Shaders/FCShaders.metal -o build/CI/FCShaders_device.air > build/CI/metal-device.log 2>&1 || { cat build/CI/metal-device.log; exit 65; }
+            echo "=== Build Release for physical iPhone (arm64) ==="
+            xcodebuild build               -project FreshCam.xcodeproj               -scheme FreshCam               -configuration Release               -destination "generic/platform=iOS"               -derivedDataPath /work/workspace/build/DerivedData               -jobs 2               ARCHS=arm64               ONLY_ACTIVE_ARCH=NO               CODE_SIGNING_ALLOWED=NO               CODE_SIGNING_REQUIRED=NO               CODE_SIGN_IDENTITY=""               ENABLE_BITCODE=NO               > /work/workspace/build/CI/build.log 2>&1 || {
+                echo "=== XCODEBUILD ERRORS ==="
+                grep -nE "error:|BUILD FAILED|fatal error:" /work/workspace/build/CI/build.log | head -n 160 || true
+                echo "=== BUILD LOG TAIL ==="
+                tail -n 160 /work/workspace/build/CI/build.log || true
+                exit 65
+              }
+            tail -n 35 /work/workspace/build/CI/build.log
+            echo "=== iDroid build completed ==="
+
+      - name: Clean up iDroid workspace mount
+        if: always() && steps.idroid.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.idroid.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+      - name: Validate app bundle and package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FreshCam.app"
+          test -d "$APP_PATH" || { echo "ERROR: Missing $APP_PATH"; exit 1; }
+          test -s "$APP_PATH/FreshCam" || { echo "ERROR: Missing app executable"; exit 1; }
+          test -s "$APP_PATH/default.metallib" || { echo "ERROR: default.metallib missing or empty"; exit 1; }
+          file "$APP_PATH/FreshCam" | tee build/CI/binary-info.txt
+          grep -qi arm64 build/CI/binary-info.txt || { echo "ERROR: arm64 executable not found"; exit 1; }
+          python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print("Bundle ID:",p.get("CFBundleIdentifier")); print("Display Name:",p.get("CFBundleDisplayName")); print("Version:",p.get("CFBundleShortVersionString")); assert p.get("CFBundleIdentifier")=="com.mindgrind.freshcam"' "$APP_PATH/Info.plist"
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/FreshCam.app
+          (cd dist && zip -qry FreshCam.ipa Payload)
+          unzip -t dist/FreshCam.ipa | tail -n 5
+          (cd dist && sha256sum FreshCam.ipa > FreshCam.ipa.sha256)
+          (cd dist && sha256sum -c FreshCam.ipa.sha256)
+          XCODE_VER="$(tr '\n' ' ' < build/CI/xcode-version.txt)"
+          SDK_VER="$(grep iphoneos build/CI/xcode-sdks.txt | tail -n 1 | xargs)"
+          SHA_SUM="$(awk '{print $1}' dist/FreshCam.ipa.sha256)"
+          IPA_SIZE="$(wc -c < dist/FreshCam.ipa | xargs)"
+          cat > dist/BUILD_INFO.txt <<EOF
+          Application: FreshCam
+          Bundle ID: com.mindgrind.freshcam
+          Build Number: ${GITHUB_RUN_NUMBER}
+          Commit SHA: ${GITHUB_SHA}
+          Runner: ubuntu-24.04-arm + iDroid Xcode 27.3
+          Xcode: ${XCODE_VER}
+          iOS SDK: ${SDK_VER}
+          Target Architecture: arm64
+          Signing Status: UNSIGNED (sideload with Sideloadly / AltStore / SideStore)
+          IPA Filename: FreshCam.ipa
+          IPA Size (bytes): ${IPA_SIZE}
+          SHA-256: ${SHA_SUM}
+          Built At (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+          cat dist/BUILD_INFO.txt
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreshCam-build-logs
+          path: build/CI/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload unsigned IPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreshCam-unsigned-ipa
+          path: |
+            dist/FreshCam.ipa
+            dist/FreshCam.ipa.sha256
+            dist/BUILD_INFO.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release (on tag or manual flag)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "$TAG" == v* ]]; then TAG="v1.0.${GITHUB_RUN_NUMBER}"; fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG"             --title "FreshCam ${TAG} (Unsigned IPA)"             --notes "Unsigned FreshCam iOS build produced via Linux ARM64 + iDroid Xcode 27.3."
+          gh release upload "$TAG" dist/FreshCam.ipa dist/FreshCam.ipa.sha256 dist/BUILD_INFO.txt --clobber

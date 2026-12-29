@@ -1,0 +1,87 @@
+name: FreshCam
+options:
+  bundleIdPrefix: com.mindgrind
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    MTL_FAST_MATH: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CURRENT_PROJECT_VERSION: "100"
+    MARKETING_VERSION: "1.0.0"
+
+targets:
+  FreshCam:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: FreshCam
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        PRODUCT_NAME: FreshCam
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam
+        INFOPLIST_FILE: FreshCam/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_STRICT_CONCURRENCY: complete
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+    frameworks:
+      - sdk: AVFoundation.framework
+      - sdk: CoreImage.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: MetalPerformanceShaders.framework
+      - sdk: Vision.framework
+      - sdk: CoreMotion.framework
+      - sdk: Accelerate.framework
+      - sdk: ImageIO.framework
+      - sdk: Photos.framework
+      - sdk: PhotosUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+  FreshCamTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: FreshCamTests
+    dependencies:
+      - target: FreshCam
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.tests
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  FreshCam:
+    build:
+      targets:
+        FreshCam: all
+        FreshCamTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - FreshCamTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
