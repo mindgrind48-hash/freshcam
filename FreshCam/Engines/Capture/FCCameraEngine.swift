@@ -164,7 +164,9 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
                 do {
                     try dev.lockForConfiguration()
                     dev.setExposureTargetBias(clamped) { [weak self] _ in
-                        self?.sessionQueue.async { self?.publishStateLocked() }
+                        if let strongSelf = self {
+                            strongSelf.sessionQueue.async { strongSelf.publishStateLocked() }
+                        }
                         gate.resume(returning: prev)
                     }
                     dev.unlockForConfiguration()
@@ -202,7 +204,9 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
                 do {
                     try dev.lockForConfiguration()
                     dev.setExposureModeCustom(duration: cmDur, iso: isoVal) { [weak self] _ in
-                        self?.sessionQueue.async { self?.publishStateLocked() }
+                        if let strongSelf = self {
+                            strongSelf.sessionQueue.async { strongSelf.publishStateLocked() }
+                        }
                         gate.resume(returning: true)
                     }
                     dev.unlockForConfiguration()
