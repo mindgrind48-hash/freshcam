@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreMedia
 import CoreImage
 import ImageIO
 
@@ -127,7 +128,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         evSchedule: [Float],
         preferBayerRAW: Bool,
         supportedDimensions: [CMVideoDimensions],
-        manualExposure: (duration: CMTime, iso: Float)? = nil,
+        manualExposure: FCManualBracketExposure? = nil,
         onBatchProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> [FCCapturedFrame] {
         let maxHardwareBatch = max(1, min(photoOutput.maxBracketedCapturePhotoCount, 4))
@@ -185,7 +186,7 @@ public final class FCCaptureEngine: NSObject, @unchecked Sendable {
         offsets: [Float],
         bayerType: OSType?,
         supportedDimensions: [CMVideoDimensions],
-        manualExposure: (duration: CMTime, iso: Float)? = nil,
+        manualExposure: FCManualBracketExposure? = nil,
         keepFullDNGOnFirstFrame: Bool
     ) async throws -> [FCCapturedFrame] {
         let bracketSettings: [AVCaptureBracketedStillImageSettings]

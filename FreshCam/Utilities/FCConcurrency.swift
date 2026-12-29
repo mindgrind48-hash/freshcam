@@ -1,6 +1,16 @@
 import Foundation
+import CoreMedia
 import OSLog
 import UIKit
+
+public struct FCManualBracketExposure: Sendable {
+    public let duration: CMTime
+    public let iso: Float
+    public init(duration: CMTime, iso: Float) {
+        self.duration = duration
+        self.iso = iso
+    }
+}
 
 public final class FCLock: @unchecked Sendable {
     private let lock = NSLock()

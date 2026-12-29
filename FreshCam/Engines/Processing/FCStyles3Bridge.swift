@@ -12,6 +12,14 @@ public struct FCExportedHEIC: Sendable {
     public let statusNote: String
 }
 
+public struct FCPreservedPortraitAux: @unchecked Sendable {
+    public let depth: AVDepthData?
+    public let portraitMatte: AVPortraitEffectsMatte?
+    public let metadata: [String: Any]
+
+    public static let empty = FCPreservedPortraitAux(depth: nil, portraitMatte: nil, metadata: [:])
+}
+
 public final class FCStyles3Bridge: @unchecked Sendable {
     private let renderer: FCMetalRenderer
 
@@ -33,7 +41,18 @@ public final class FCStyles3Bridge: @unchecked Sendable {
         cleanMeta[kCGImagePropertyOrientation as String] = 1
         var tiff = (cleanMeta[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
         tiff[kCGImagePropertyTIFFOrientation as String] = 1
+        if tiff[kCGImagePropertyTIFFMake as String] == nil { tiff[kCGImagePropertyTIFFMake as String] = "Apple" }
+        if tiff[kCGImagePropertyTIFFModel as String] == nil { tiff[kCGImagePropertyTIFFModel as String] = "iPhone" }
         cleanMeta[kCGImagePropertyTIFFDictionary as String] = tiff
+
+        var exif = (cleanMeta[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
+        if exif[kCGImagePropertyExifDateTimeOriginal as String] == nil {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            exif[kCGImagePropertyExifDateTimeOriginal as String] = fmt.string(from: Date())
+        }
+        cleanMeta[kCGImagePropertyExifDictionary as String] = exif
 
         let taggedSDR = sdrBaseImage.settingProperties(cleanMeta)
 
@@ -117,8 +136,12 @@ public final class FCStyles3Bridge: @unchecked Sendable {
         )
     }
 
-    public static func readPreservedPortraitAux(from heicURL: URL) -> (depth: AVDepthData?, portraitMatte: AVPortraitEffectsMatte?) {
-        guard let src = CGImageSourceCreateWithURL(heicURL as CFURL, nil) else { return (nil, nil) }
+    public static func readPreservedPortraitAux(from heicURL: URL, loadDepth: Bool) -> FCPreservedPortraitAux {
+        guard let src = CGImageSourceCreateWithURL(heicURL as CFURL, nil) else { return .empty }
+        let meta = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any]) ?? [:]
+        guard loadDepth else {
+            return FCPreservedPortraitAux(depth: nil, portraitMatte: nil, metadata: meta)
+        }
         var depth: AVDepthData? = nil
         if let dispDict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeDisparity) as? [AnyHashable: Any] {
             depth = try? AVDepthData(fromDictionaryRepresentation: dispDict)
@@ -129,6 +152,6 @@ public final class FCStyles3Bridge: @unchecked Sendable {
         if let matteDict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypePortraitEffectsMatte) as? [AnyHashable: Any] {
             matte = try? AVPortraitEffectsMatte(fromDictionaryRepresentation: matteDict)
         }
-        return (depth, matte)
+        return FCPreservedPortraitAux(depth: depth, portraitMatte: matte, metadata: meta)
     }
 }

@@ -189,7 +189,7 @@ public struct PhotoEditorView: View {
         let preserveDepth = item.hasPortraitDepth
 
         let exportedResult = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
-            let aux = preserveDepth ? FCStyles3Bridge.readPreservedPortraitAux(from: origURL) : (nil, nil)
+            let aux = FCStyles3Bridge.readPreservedPortraitAux(from: origURL, loadDepth: preserveDepth)
             let pair = engine.renderPair(
                 linearInput: baseBox.value, recipe: currentRecipe, depthData: aux.depth,
                 preferOpticalMetalBokeh: true, isSceneReferredLinear: isLinearRAW
@@ -197,6 +197,7 @@ public struct PhotoEditorView: View {
             return engine.stylesBridge.encodeHybridHEIC(
                 sdrBaseImage: pair.sdrBaseImage,
                 linearHDRImage: currentRecipe.embedAdaptiveHDRGainMap ? pair.linearHDRImage : nil,
+                metadata: aux.metadata,
                 depthData: aux.depth, portraitEffectsMatte: aux.portraitMatte,
                 embedAdaptiveHDRGainMap: currentRecipe.embedAdaptiveHDRGainMap,
                 unlockStyles3: currentRecipe.unlockStyles3OnExport

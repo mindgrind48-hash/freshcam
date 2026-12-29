@@ -117,14 +117,14 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         }
     }
 
-    public func clampedManualBracketExposure(durationSeconds: Double) -> (duration: CMTime, iso: Float)? {
+    public func clampedManualBracketExposure(durationSeconds: Double) -> FCManualBracketExposure? {
         stateLock.withLock {
             guard let dev = currentDevice, dev.position == .back else { return nil }
             let minD = CMTimeGetSeconds(dev.activeFormat.minExposureDuration)
             let maxD = min(1.0, CMTimeGetSeconds(dev.activeFormat.maxExposureDuration))
             let dur = FCMath.clamp(durationSeconds, min: minD, max: maxD)
             let iso = FCMath.clamp(max(dev.iso, 400), min: dev.activeFormat.minISO, max: min(dev.activeFormat.maxISO, 3200))
-            return (CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000), iso)
+            return FCManualBracketExposure(duration: CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000), iso: iso)
         }
     }
 
@@ -524,7 +524,7 @@ public final class FCCameraEngine: ObservableObject {
     public func restoreContinuousAutoExposure() { controller.restoreContinuousAutoExposure() }
     public func supportedMaxPhotoDimensions() -> [CMVideoDimensions] { controller.supportedMaxPhotoDimensions() }
     public func isCurrentSceneLowLight() -> Bool { controller.isCurrentSceneLowLight() }
-    public func clampedManualBracketExposure(durationSeconds: Double) -> (duration: CMTime, iso: Float)? {
+    public func clampedManualBracketExposure(durationSeconds: Double) -> FCManualBracketExposure? {
         controller.clampedManualBracketExposure(durationSeconds: durationSeconds)
     }
 

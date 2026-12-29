@@ -52,6 +52,7 @@ targets:
       - sdk: Photos.framework
       - sdk: PhotosUI.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: VideoToolbox.framework
 
   FreshCamTests:
     type: bundle.unit-test

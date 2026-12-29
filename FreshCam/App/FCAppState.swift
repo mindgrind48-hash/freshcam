@@ -1,6 +1,8 @@
 import Foundation
+import Combine
 import SwiftUI
 import CoreImage
+import CoreMedia
 import AVFoundation
 
 @MainActor
@@ -260,7 +262,7 @@ public final class FCAppState: ObservableObject {
             if req.mode == .nightSight {
                 let targetCount = req.frameCount.rawValue
                 var appliedFrontBias = false
-                var manualBracketExp: (duration: CMTime, iso: Float)? = nil
+                var manualBracketExp: FCManualBracketExposure? = nil
 
                 if req.isFrontCamera {
                     captureProgress = FCCaptureProgress(stage: "Boosting Front Exposure (+3.0 EV)…", fraction: 0.12)
